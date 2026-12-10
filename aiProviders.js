@@ -6,15 +6,28 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PREFERENCES_PATH = process.env.TURBO_PREFERENCES_PATH
   || path.join(__dirname, 'preferences.json');
 const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
+const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
 
 function normalizeKeys(keys) {
   if (!Array.isArray(keys)) return [];
   return keys.filter(key => typeof key === 'string' && key.trim()).map(key => key.trim());
 }
 
+let configCache = null;
+let configCacheMtime = null;
+const CONFIG_CACHE_TTL_MS = 1000; // Re-check file modification time every second
+
 function readConfig() {
   if (!fs.existsSync(PREFERENCES_PATH)) {
     throw new Error(`Missing preferences file: ${PREFERENCES_PATH}`);
+  }
+
+  const stats = fs.statSync(PREFERENCES_PATH);
+  const currentMtime = stats.mtimeMs;
+
+  // Return cached config if file hasn't been modified and cache is recent
+  if (configCache && configCacheMtime === currentMtime) {
+    return configCache;
   }
 
   const config = JSON.parse(fs.readFileSync(PREFERENCES_PATH, 'utf8'));
@@ -24,7 +37,7 @@ function readConfig() {
 
   const models = config.models && typeof config.models === 'object' ? config.models : {};
 
-  return {
+  configCache = {
     ally: normalizeKeys(config.ally),
     gemini: normalizeKeys(config.gemini),
     openrouter: normalizeKeys(config.openrouter),
@@ -34,6 +47,8 @@ function readConfig() {
       openrouter: typeof models.openrouter === 'string' ? models.openrouter.trim() : '',
     },
   };
+  configCacheMtime = currentMtime;
+  return configCache;
 }
 
 function keysForProvider(config, provider) {
@@ -66,7 +81,15 @@ function saveConfig(config) {
   existing.ally = config.ally;
   existing.gemini = config.gemini;
   existing.openrouter = config.openrouter;
-  fs.writeFileSync(PREFERENCES_PATH, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+  
+  // Atomic write: write to temp file then rename
+  const tempPath = `${PREFERENCES_PATH}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tempPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+  fs.renameSync(tempPath, PREFERENCES_PATH);
+  
+  // Invalidate cache after save
+  configCache = null;
+  configCacheMtime = null;
 }
 
 function getErrorDetails(error) {
@@ -78,6 +101,35 @@ function getErrorDetails(error) {
     body: error.error || error.body || error.response?.data || null,
   };
 }
+
+function redactSensitiveFields(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  
+  const sensitiveKeys = new Set([
+    'key', 'apikey', 'api_key', 'token', 'password', 'secret',
+    'auth', 'authorization', 'credential', 'bearer', 'session',
+    'cookie', 'csrf', 'xsrf', 'private', 'access_token', 'refresh_token',
+  ]);
+  
+  if (Array.isArray(obj)) {
+    return obj.map(item => redactSensitiveFields(item));
+  }
+  
+  const redacted = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const lowerKey = key.toLowerCase();
+    if (sensitiveKeys.has(lowerKey) || lowerKey.includes('secret') || lowerKey.includes('token') || lowerKey.includes('key')) {
+      redacted[key] = '[REDACTED]';
+    } else if (typeof value === 'object' && value !== null) {
+      redacted[key] = redactSensitiveFields(value);
+    } else {
+      redacted[key] = value;
+    }
+  }
+  return redacted;
+}
+
+export { redactSensitiveFields };
 
 function messageText(content) {
   if (typeof content === 'string') return content;
@@ -365,36 +417,51 @@ function createAllyClient(apiKey) {
     chat: {
       completions: {
         create: async body => {
-          const response = await fetch('https://ally.nabzclan.vip/api/collective/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              ...body,
-              model: 'ally-2-fast',
-              messages: openaiMessages(body.messages),
-            }),
-          });
-
-          const responseBody = await response.text();
-          let parsed;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
           try {
-            parsed = responseBody ? JSON.parse(responseBody) : {};
-          } catch {
-            parsed = { message: responseBody };
-          }
+            const response = await fetch('https://ally.nabzclan.vip/api/collective/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                ...body,
+                model: body.model || modelForProvider('ally'),
+                messages: openaiMessages(body.messages),
+              }),
+              signal: controller.signal,
+            });
 
-          if (!response.ok) {
-            const error = new Error(parsed.error?.message || `Ally request failed (${response.status})`);
-            error.status = response.status;
-            error.statusCode = response.status;
-            error.error = parsed.error || parsed;
+            const responseBody = await response.text();
+            let parsed;
+            try {
+              parsed = responseBody ? JSON.parse(responseBody) : {};
+            } catch {
+              parsed = { message: responseBody };
+            }
+
+            if (!response.ok) {
+              const error = new Error(parsed.error?.message || `Ally request failed (${response.status})`);
+              error.status = response.status;
+              error.statusCode = response.status;
+              error.error = parsed.error || parsed;
+              throw error;
+            }
+
+            return parsed;
+          } catch (error) {
+            if (error?.name === 'AbortError') {
+              const timeoutError = new Error(`Ally request timed out after ${PROVIDER_TIMEOUT_MS}ms`);
+              timeoutError.status = 408;
+              timeoutError.statusCode = 408;
+              throw timeoutError;
+            }
             throw error;
+          } finally {
+            clearTimeout(timer);
           }
-
-          return parsed;
         },
       },
     },
@@ -406,36 +473,51 @@ function createOpenRouterClient(apiKey) {
     chat: {
       completions: {
         create: async body => {
-          const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              'X-Title': 'Turbo',
-            },
-            body: JSON.stringify({
-              ...body,
-              messages: openaiMessages(body.messages),
-            }),
-          });
-
-          const responseBody = await response.text();
-          let parsed;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
           try {
-            parsed = responseBody ? JSON.parse(responseBody) : {};
-          } catch {
-            parsed = { message: responseBody };
-          }
+            const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+                'X-Title': 'Turbo',
+              },
+              body: JSON.stringify({
+                ...body,
+                messages: openaiMessages(body.messages),
+              }),
+              signal: controller.signal,
+            });
 
-          if (!response.ok) {
-            const error = new Error(parsed.error?.message || `OpenRouter request failed (${response.status})`);
-            error.status = response.status;
-            error.statusCode = response.status;
-            error.error = parsed.error || parsed;
+            const responseBody = await response.text();
+            let parsed;
+            try {
+              parsed = responseBody ? JSON.parse(responseBody) : {};
+            } catch {
+              parsed = { message: responseBody };
+            }
+
+            if (!response.ok) {
+              const error = new Error(parsed.error?.message || `OpenRouter request failed (${response.status})`);
+              error.status = response.status;
+              error.statusCode = response.status;
+              error.error = parsed.error || parsed;
+              throw error;
+            }
+
+            return parsed;
+          } catch (error) {
+            if (error?.name === 'AbortError') {
+              const timeoutError = new Error(`OpenRouter request timed out after ${PROVIDER_TIMEOUT_MS}ms`);
+              timeoutError.status = 408;
+              timeoutError.statusCode = 408;
+              throw timeoutError;
+            }
             throw error;
+          } finally {
+            clearTimeout(timer);
           }
-
-          return parsed;
         },
       },
     },
@@ -465,18 +547,35 @@ async function withAIKey(operation) {
       const key = currentKeys[index];
       const client = createProviderClient(provider, key);
 
-      try {
-        console.log(`[Turbo] Using ${providerLabel(provider)} key ${index + 1} of ${currentKeys.length}.`);
-        return await operation(client, provider, key);
-      } catch (error) {
-        lastError = error;
-        console.error(`[Turbo] ${providerLabel(provider)} request failed. ${JSON.stringify(getErrorDetails(error))}`);
+      let retryCount = 0;
+      const maxRetries = 2;
+      
+      while (retryCount <= maxRetries) {
+        try {
+          console.log(`[Turbo] Using ${providerLabel(provider)} key ${index + 1} of ${currentKeys.length}.`);
+          return await operation(client, provider, key);
+        } catch (error) {
+          lastError = error;
+          const errorDetails = redactSensitiveFields(getErrorDetails(error));
+          
+          // Retry on 429 rate limit errors
+          if (error.status === 429 && retryCount < maxRetries) {
+            const waitMs = retryDelayMs(errorDetails, error);
+            console.log(`[Turbo] ${providerLabel(provider)} rate limited. Retrying in ${Math.ceil(waitMs / 1000)}s.`);
+            await sleep(waitMs);
+            retryCount++;
+            continue;
+          }
+          
+          console.error(`[Turbo] ${providerLabel(provider)} request failed. ${JSON.stringify(errorDetails)}`);
 
-        const latestConfig = readConfig();
-        const providerKeys = latestConfig[provider];
-        if (Array.isArray(providerKeys) && providerKeys.includes(key)) {
-          latestConfig[provider] = moveKeyToBottom(providerKeys, key);
-          saveConfig(latestConfig);
+          const latestConfig = readConfig();
+          const providerKeys = latestConfig[provider];
+          if (Array.isArray(providerKeys) && providerKeys.includes(key)) {
+            latestConfig[provider] = moveKeyToBottom(providerKeys, key);
+            saveConfig(latestConfig);
+          }
+          break;
         }
       }
     }

@@ -13,6 +13,33 @@ function serializeToolResult(result) {
   }
 }
 
+function redactSensitiveFields(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  
+  const sensitiveKeys = new Set([
+    'key', 'apikey', 'api_key', 'token', 'password', 'secret',
+    'auth', 'authorization', 'credential', 'bearer', 'session',
+    'cookie', 'csrf', 'xsrf', 'private', 'access_token', 'refresh_token',
+  ]);
+  
+  if (Array.isArray(obj)) {
+    return obj.map(item => redactSensitiveFields(item));
+  }
+  
+  const redacted = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const lowerKey = key.toLowerCase();
+    if (sensitiveKeys.has(lowerKey) || lowerKey.includes('secret') || lowerKey.includes('token') || lowerKey.includes('key')) {
+      redacted[key] = '[REDACTED]';
+    } else if (typeof value === 'object' && value !== null) {
+      redacted[key] = redactSensitiveFields(value);
+    } else {
+      redacted[key] = value;
+    }
+  }
+  return redacted;
+}
+
 function shortTarget(value, fallback = 'item') {
   const target = String(value || '').trim();
   if (!target) return fallback;
@@ -311,7 +338,8 @@ async function runAgent({
       }
 
       const detail = describeToolAction(name, args);
-      console.log(`[Turbo] Tool round ${round}: ${name} ${JSON.stringify(args).slice(0, 300)}`);
+      const redactedArgs = redactSensitiveFields(args);
+      console.log(`[Turbo] Tool round ${round}: ${name} ${JSON.stringify(redactedArgs).slice(0, 300)}`);
       if (onProgress) {
         await onProgress({
           round,

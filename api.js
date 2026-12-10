@@ -4,7 +4,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs, createProviderClient } from './aiProviders.js';
+import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs, createProviderClient, redactSensitiveFields } from './aiProviders.js';
 import { buildWebSystemPrompt } from './systemPrompt.js';
 
 
@@ -126,7 +126,8 @@ async function streamWithProviders(messages) {
         return { stream, provider };
       } catch (error) {
         lastError = error;
-        console.error(`[Turbo API] ${provider} request failed. ${JSON.stringify(getErrorDetails(error))}`);
+        const errorDetails = redactSensitiveFields(getErrorDetails(error));
+        console.error(`[Turbo API] ${provider} request failed. ${JSON.stringify(errorDetails)}`);
 
         const latestConfig = readConfig();
         const providerKeys = latestConfig[provider];

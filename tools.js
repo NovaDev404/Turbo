@@ -71,11 +71,16 @@ function truncate(value, max = 12000) {
   return `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
 }
 
-function pathInsideRoot(rootPath, candidatePath) {
+async function pathInsideRoot(rootPath, candidatePath) {
   const normalizedRoot = path.normalize(rootPath);
   const normalizedCandidate = path.normalize(candidatePath);
-  if (normalizedCandidate === normalizedRoot) return true;
-  return normalizedCandidate.startsWith(`${normalizedRoot}${path.sep}`);
+  
+  // Resolve symlinks before containment check to prevent symlink escape
+  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
+  const realCandidate = await fs.realpath(normalizedCandidate).catch(() => normalizedCandidate);
+  
+  if (realCandidate === realRoot) return true;
+  return realCandidate.startsWith(`${realRoot}${path.sep}`);
 }
 
 function isIpAddress(hostname) {
@@ -182,13 +187,30 @@ function createPinnedDispatcher(hostname, selectedAddress, selectedFamily) {
   const expectedHostname = String(hostname || '').toLowerCase();
   return new UndiciAgent({
     connect: {
-      lookup: (lookupHostname, _options, callback) => {
+      lookup: async (lookupHostname, _options, callback) => {
         const lowered = String(lookupHostname || '').toLowerCase();
         if (lowered !== expectedHostname) {
           callback(new Error(`Unexpected DNS lookup hostname: ${lookupHostname}`));
           return;
         }
-        callback(null, selectedAddress, selectedFamily);
+        
+        // Re-resolve DNS on each connection to catch TOCTOU attacks
+        try {
+          const addresses = await dns.lookup(lookupHostname, { all: true, verbatim: true });
+          if (!addresses.length) {
+            callback(new Error('DNS re-resolution failed: no addresses'));
+            return;
+          }
+          if (addresses.some(record => isPrivateOrLocalIp(record.address))) {
+            callback(new Error('DNS re-resolved to blocked private/local IP address'));
+            return;
+          }
+          // Use the current resolved address (may differ from initial)
+          const current = addresses.find(record => record.family === selectedFamily) || addresses[0];
+          callback(null, current.address, current.family);
+        } catch (error) {
+          callback(error);
+        }
       },
     },
   });
@@ -206,7 +228,7 @@ async function fetchUrlToBuffer(inputUrl, {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
-    const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
+    const dispatcher = createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.selectedAddress,
       current.selectedFamily,
@@ -220,7 +242,7 @@ async function fetchUrlToBuffer(inputUrl, {
           ...headers,
         },
         signal: controller.signal,
-        ...(dispatcher ? { dispatcher } : {}),
+        dispatcher,
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -655,7 +677,7 @@ async function resolvePathWithinRoot(rootPath, relativePath = '.') {
   const resolved = path.resolve(rootResolved, cleaned);
   const normalized = path.normalize(resolved);
   const normalizedRoot = path.normalize(rootResolved);
-  if (!pathInsideRoot(normalizedRoot, normalized)) {
+  if (!(await pathInsideRoot(normalizedRoot, normalized))) {
     throw new Error('Path escapes the root');
   }
 
@@ -667,7 +689,7 @@ async function resolvePathWithinRoot(rootPath, relativePath = '.') {
       const realProbe = await fs.realpath(probe);
       const suffix = path.relative(probe, normalized);
       const rebuilt = suffix && suffix !== '.' ? path.resolve(realProbe, suffix) : realProbe;
-      if (!pathInsideRoot(realRoot, rebuilt)) {
+      if (!(await pathInsideRoot(realRoot, rebuilt))) {
         throw new Error('Path escapes the root (symlink)');
       }
       return rebuilt;
@@ -680,7 +702,7 @@ async function resolvePathWithinRoot(rootPath, relativePath = '.') {
         throw new Error('Path resolution failed');
       }
       probe = parent;
-      if (!pathInsideRoot(normalizedRoot, probe)) {
+      if (!(await pathInsideRoot(normalizedRoot, probe))) {
         throw new Error('Path escapes the root');
       }
     }
