@@ -11,6 +11,6 @@
   "models": {
     "gemini": "gemini-flash-lite-latest",
     "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "ally": "ally-2"
+    "ally": "ally-2-fast"
   }
 }
