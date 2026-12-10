@@ -3,7 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.dirname(__dirname);
+const ROOT = path.dirname(path.dirname(__dirname));
 const PREFERENCES_PATH = process.env.TURBO_PREFERENCES_PATH
   || path.join(ROOT, 'preferences.json');
 

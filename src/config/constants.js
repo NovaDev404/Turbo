@@ -3,7 +3,7 @@ import { fileURLToPath } from 'url';
 import fssync from 'fs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.dirname(__dirname);
+const ROOT = path.dirname(path.dirname(__dirname));
 const VENV_PYTHON = path.join(ROOT, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python');
 const PYTHON_EXECUTABLE = process.env.TURBO_PYTHON || (fssync.existsSync(VENV_PYTHON) ? VENV_PYTHON : 'python3');
 const SANDBOX_ROOT = path.join(ROOT, 'sandbox');
