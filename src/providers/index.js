@@ -1,12 +1,11 @@
 import { readConfig, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, redactSensitiveFields, normalizeKeys } from './config.js';
-import { createAllyClient, analyzeImageWithAlly, withAllyKey } from './ally.js';
+import { createAllyClient, withAllyKey } from './ally.js';
 import { createGeminiClient, withGeminiKey, retryDelayMs, analyzeImageWithGemini } from './gemini.js';
 import { createOpenRouterClient, withOpenRouterKey, analyzeImageWithOpenRouter } from './openrouter.js';
 
 const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
-// Ally's public Chat Completions docs do not explicitly guarantee image input.
-// Prefer providers with documented base64 vision support; retain Ally last as a fallback.
-const VISION_PROVIDER_ORDER = ['openrouter', 'gemini', 'ally'];
+// Only providers with supported image-input implementations are eligible for vision.
+const VISION_PROVIDER_ORDER = ['openrouter', 'gemini'];
 const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
 
 function createProviderClient(provider, key) {
@@ -146,7 +145,7 @@ function normalizeVisionDescription(result, provider = 'vision') {
 }
 
 async function runVisionFallback({ prompt, mimeType, base64Data, providers = [] }) {
-  let lastError = new Error('No Ally, Gemini, or OpenRouter vision keys are available');
+  let lastError = new Error('No Gemini or OpenRouter vision keys are available');
   let attempted = false;
 
   for (const providerConfig of providers) {
@@ -178,7 +177,7 @@ async function runVisionFallback({ prompt, mimeType, base64Data, providers = [] 
   }
 
   if (!attempted) {
-    throw new Error('No Ally, Gemini, or OpenRouter API keys are configured for image analysis');
+    throw new Error('No Gemini or OpenRouter API keys are configured for image analysis');
   }
   throw lastError;
 }
@@ -188,7 +187,6 @@ async function withVisionKey({ prompt, mimeType, base64Data }) {
   const providerFunctions = {
     openrouter: analyzeImageWithOpenRouter,
     gemini: analyzeImageWithGemini,
-    ally: analyzeImageWithAlly,
   };
 
   const providers = VISION_PROVIDER_ORDER.map(provider => ({
@@ -225,7 +223,6 @@ export {
   redactSensitiveFields,
   normalizeKeys,
   retryDelayMs,
-  analyzeImageWithAlly,
   analyzeImageWithGemini,
   analyzeImageWithOpenRouter,
 };
