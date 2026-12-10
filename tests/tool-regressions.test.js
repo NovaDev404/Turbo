@@ -22,6 +22,7 @@ import {
   fetchAttachmentBuffer,
   fetchChannelMessages,
   isDiscordAttachmentUrlExpired,
+  isDiscordCdnHostname,
   resolveAttachmentCandidates,
   userCanReadChannelHistory,
 } from '../tools.js';
@@ -288,6 +289,13 @@ test('OpenRouter vision treats empty model output as a provider failure', async 
     globalThis.fetch = originalFetch;
   }
 });
+test('Discord CDN detection includes cdn.discordapp.com attachment hosts', () => {
+  assert.equal(isDiscordCdnHostname('cdn.discordapp.com'), true);
+  assert.equal(isDiscordCdnHostname('media.discordapp.net'), true);
+  assert.equal(isDiscordCdnHostname('cdn.discord.com'), true);
+  assert.equal(isDiscordCdnHostname('example.com'), false);
+});
+
 test('Discord attachment downloads retry transient CDN connection failures', async () => {
   const originalFetch = globalThis.fetch;
   let attempts = 0;
