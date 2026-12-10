@@ -432,6 +432,7 @@ test('Discord attachment downloader refreshes expired signed CDN URLs from the s
 test('Discord attachment message lookup reports deleted messages clearly', async () => {
   const channel = {
     id: 'channel-2',
+    isTextBased: () => true,
     isDMBased: () => true,
     recipient: { id: 'user-2' },
     messages: {
