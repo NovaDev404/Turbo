@@ -10,6 +10,16 @@ function openaiMessages(messages) {
       rest.tool_calls = rest.tool_calls.map(call => {
         if (!call || typeof call !== 'object') return call;
         const { signature, ...callRest } = call;
+        const googleSignature = callRest.extra_content?.google?.thought_signature || signature;
+        if (typeof googleSignature === 'string' && googleSignature) {
+          callRest.extra_content = {
+            ...(callRest.extra_content || {}),
+            google: {
+              ...(callRest.extra_content?.google || {}),
+              thought_signature: googleSignature,
+            },
+          };
+        }
         return callRest;
       });
     }
