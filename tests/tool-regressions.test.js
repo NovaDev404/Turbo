@@ -93,7 +93,7 @@ test('Gemini vision uses the native inline image format and API-key header', asy
       base64Data: 'dGVzdA==',
     });
 
-    assert.equal(result, 'A red car.\\n Parked outside.');
+    assert.equal(result, 'A red car.\n Parked outside.');
     assert.equal(
       request.url,
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
@@ -209,7 +209,7 @@ test('OpenRouter vision sends an OpenAI-compatible base64 image and parses text 
       base64Data: 'dGVzdA==',
     });
 
-    assert.equal(result, 'A blue bicycle.\\n It has a basket.');
+    assert.equal(result, 'A blue bicycle.\n It has a basket.');
     assert.equal(request.url, 'https://openrouter.ai/api/v1/chat/completions');
     assert.equal(request.options.headers.Authorization, 'Bearer openrouter-test-key');
     assert.equal(request.body.model, 'nvidia/nemotron-3.5-super-vl:free');
