@@ -20,6 +20,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
+const VENV_PYTHON = path.join(ROOT, '.venv', process.platform === 'win32' ? 'Scripts' : 'bin', process.platform === 'win32' ? 'python.exe' : 'python');
+const PYTHON_EXECUTABLE = process.env.TURBO_PYTHON || (fssync.existsSync(VENV_PYTHON) ? VENV_PYTHON : 'python3');
 const SANDBOX_ROOT = path.join(ROOT, 'sandbox');
 const SCRIPTS_ROOT = path.join(ROOT, 'scripts');
 const WEB_ROOT = '/var/www/sideloading/htdocs/bot';
@@ -1431,7 +1433,7 @@ async function executeTool(name, args = {}, context) {
         if (action === 'search') {
           const query = String(args.query || '').trim();
           if (!query) return { error: 'query is required' };
-          const result = await runProcess('python3', [path.join(SCRIPTS_ROOT, 'web_search.py')], {
+          const result = await runProcess(PYTHON_EXECUTABLE, [path.join(SCRIPTS_ROOT, 'web_search.py')], {
             cwd: ROOT,
             input: { query, num_results: args.num_results || 5 },
             timeoutMs: 45000,
