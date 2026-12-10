@@ -4,3 +4,7 @@ sandbox/
 preferences.json
 package-lock.json
 logs/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
