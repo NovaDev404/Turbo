@@ -2179,6 +2179,8 @@ export {
   ownerTools,
   getToolsForUser,
   formatDiscordMessage,
+  fetchChannelMessages,
+  userCanReadChannelHistory,
   WEB_ROOT,
   SANDBOX_ROOT,
   ROOT,
