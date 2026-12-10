@@ -1,4 +1,5 @@
 import { runAgent } from '../agent/index.js';
+import { analyzeDiscordMessageImages } from '../../tools.js';
 import {
   messageToChatTurn,
   buildReplyChain,
@@ -41,6 +42,45 @@ async function handleChatMessage(message, client) {
     debugLog(`Agent start for ${message.author.id} with ${history.length} transcript messages`);
     if (DEBUG_MODE) {
       debugLog(`Transcript: ${JSON.stringify(history, null, 2)}`);
+    }
+
+    // Chat Completions receives text-only history here. Analyse the real
+    // attachment bytes with a vision-capable provider first, then include the
+    // resulting visual context in the user's turn so the chat model can use it.
+    try {
+      const imageAnalyses = await analyzeDiscordMessageImages(
+        { client, message, contextMessages: replyChain },
+        { prompt: message.content || '' },
+      );
+
+      if (imageAnalyses.length) {
+        const visualContext = imageAnalyses.map(result => {
+          if (result.description) {
+            const provider = result.provider ? ` via ${result.provider}` : '';
+            return `Attachment "${result.name}" analysed${provider}:\n${result.description}`;
+          }
+          return `Attachment "${result.name}" could not be analysed: ${result.error || 'Unknown vision error'}`;
+        }).join('\n\n');
+        const contextBlock = `[Turbo image vision context]\n${visualContext}\n[End Turbo image vision context]`;
+
+        let lastUserTurn = null;
+        for (let index = history.length - 1; index >= 0; index -= 1) {
+          if (history[index]?.role === 'user') {
+            lastUserTurn = history[index];
+            break;
+          }
+        }
+
+        if (lastUserTurn) {
+          lastUserTurn.content = `${lastUserTurn.content || ''}\n\n${contextBlock}`.trim();
+        } else {
+          history.push({ role: 'user', content: contextBlock });
+        }
+
+        debugLog(`Added visual context for ${imageAnalyses.length} image attachment(s)`);
+      }
+    } catch (error) {
+      console.error('[Turbo] Automatic Discord image analysis failed:', error);
     }
 
     const result = await runAgent({
