@@ -8,7 +8,7 @@ Turbo is a Discord chat agent for NexSideloading. Mention the bot, DM it, or sta
 
 - **Discord history** — search messages, view recent messages, open a message and list accessible text channels.
 - **Web** — search the web and read public webpages.
-- **Attachments** — list, download, read and analyse Discord attachments, and attach sandbox files to a reply.
+- **Attachments** — list, download, read and analyse Discord attachments, and attach sandbox files to a reply. Image analysis tries Ally first, then Gemini and OpenRouter.
 - **NexCerts** — list certificates, retrieve certificate details and check certificate files.
 - **App Store** — browse recently added apps, search apps and retrieve app details.
 
@@ -20,7 +20,7 @@ The configured owner (`OWNER_USER_ID`) also has access to:
 - **Sandbox files** — list, read, write and delete files.
 - **Downloads** — download public HTTP/HTTPS files into the sandbox.
 - **Website publishing** — publish sandbox files and manage files under `/var/www/sideloading/htdocs/bot/`.
-- **API key checks** — check configured Gemini and OpenRouter keys.
+- **API key checks** — check configured Ally, Gemini and OpenRouter keys.
 
 The agent allows up to 100 tool rounds per request by default. Change this with `MAX_TOOL_ROUNDS`.
 
@@ -30,7 +30,7 @@ The agent allows up to 100 tool rounds per request by default. Change this with 
 - Python 3.
 - Docker for the isolated shell and Python tools (recommended and enabled by default).
 - A Discord bot token with the required Gateway intents enabled.
-- Gemini and/or OpenRouter API keys.
+- Ally, Gemini and/or OpenRouter API keys.
 
 ## Setup
 
@@ -138,7 +138,7 @@ Useful PM2 commands:
 
 ## Notes
 
-- Ally is tried first, followed by Gemini and OpenRouter. A tool conversation stays on the provider that started it so provider-specific tool signatures and state are preserved; failed keys rotate within that provider.
+- Ally is tried first for chat and image analysis, followed by Gemini and OpenRouter. Image analysis uses Ally's OpenAI-compatible Chat Completions endpoint and falls back when a key/model lacks vision access. A tool conversation stays on the provider that started it so provider-specific tool signatures and state are preserved; failed keys rotate within that provider.
 - Provider keys and model preferences are stored in `preferences.json` unless supplied through environment variables.
 - Sandbox files are stored in `sandbox/`.
 - The default Docker image is `python:3`. Override it with `DOCKER_IMAGE` if your workload needs a different runtime.
