@@ -353,13 +353,11 @@ function userCanViewChannel(channel, requester) {
   return Boolean(permissions?.has(PermissionFlagsBits.ViewChannel));
 }
 
-function userCanReadChannelHistory(channel, message) {
-  const requesterMember = message?.member || null;
+async function userCanReadChannelHistory(channel, message) {
   const requesterUser = message?.author || null;
 
   if (!channel?.guild) {
-    if (!channel?.isDMBased?.()) return false;
-    if (!requesterUser?.id) return false;
+    if (!channel?.isDMBased?.() || !requesterUser?.id) return false;
     if (String(channel.id) !== String(message?.channelId || '')) return false;
 
     const participantIds = new Set();
@@ -372,13 +370,37 @@ function userCanReadChannelHistory(channel, message) {
     return participantIds.has(String(requesterUser.id));
   }
 
-  if (!requesterMember) return false;
-  const permissions = channel.permissionsFor(requesterMember);
-  return Boolean(permissions?.has(PermissionFlagsBits.ViewChannel) && permissions?.has(PermissionFlagsBits.ReadMessageHistory));
+  if (!requesterUser?.id) return false;
+
+  // message.member belongs to the message's guild. When a request targets a
+  // different guild/channel, resolve the requester in the target guild before
+  // calculating permissions rather than passing a member from the wrong guild.
+  let requesterMember = message?.member || null;
+  if (requesterMember?.guild?.id !== channel.guild.id) {
+    requesterMember = channel.guild.members.cache.get(String(requesterUser.id)) || null;
+  }
+
+  if (!requesterMember) {
+    try {
+      requesterMember = await channel.guild.members.fetch(String(requesterUser.id));
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    const permissions = channel.permissionsFor(requesterMember);
+    return Boolean(
+      permissions?.has(PermissionFlagsBits.ViewChannel)
+      && permissions?.has(PermissionFlagsBits.ReadMessageHistory)
+    );
+  } catch {
+    return false;
+  }
 }
 
 async function assertCanReadChannelHistory(channel, message) {
-  if (!userCanReadChannelHistory(channel, message)) {
+  if (!(await userCanReadChannelHistory(channel, message))) {
     throw new Error('You do not have permission to read this channel history');
   }
 }
@@ -914,7 +936,9 @@ async function getContextMessages(context = {}) {
     if (!referenceId || !current.channel?.messages?.fetch) break;
 
     try {
-      current = await current.channel.messages.fetch(referenceId);
+      current = typeof current.fetchReference === 'function'
+        ? await current.fetchReference()
+        : await current.channel.messages.fetch(referenceId);
     } catch {
       break;
     }
@@ -987,8 +1011,9 @@ async function resolveAttachmentCandidates(context, args = {}) {
     }
     scopedMessages = [target];
   } else if (args.channel_id) {
-    const filtered = messages.filter(msg => msg.channelId === args.channel_id);
-    if (filtered.length) scopedMessages = filtered;
+    // An explicit channel filter must never fall back to attachments from the
+    // current reply chain when that channel has no messages in the context.
+    scopedMessages = messages.filter(msg => String(msg.channelId) === String(args.channel_id));
   }
 
   const candidates = collectAttachmentCandidates(scopedMessages).filter(candidate =>
@@ -1378,24 +1403,47 @@ function formatDiscordMessage(message) {
 }
 
 async function fetchChannelMessages(channel, { limit = 50, authorId = null, scan = null } = {}) {
-  const target = scan || limit;
+  const target = Math.max(1, Number(scan || limit) || limit);
   const collected = [];
-  let before;
+  const seen = new Set();
+  let before = null;
 
   while (collected.length < target) {
     const batchSize = Math.min(100, target - collected.length);
-    const batch = await channel.messages.fetch({ limit: batchSize, ...(before ? { before } : {}) });
-    if (!batch.size) break;
-    for (const msg of batch.values()) {
-      if (authorId && msg.author?.id !== authorId) continue;
+    const batch = await channel.messages.fetch({
+      limit: batchSize,
+      ...(before ? { before } : {}),
+    });
+    const page = [...(batch?.values?.() || [])];
+    if (!page.length) break;
+
+    for (const msg of page) {
+      if (!msg?.id || seen.has(String(msg.id))) continue;
+      seen.add(String(msg.id));
+      if (authorId && String(msg.author?.id) !== String(authorId)) continue;
       collected.push(msg);
       if (collected.length >= target) break;
     }
-    before = batch.last()?.id;
-    if (!before || batch.size < batchSize) break;
+
+    // Discord message collections are normally newest-first. Use the smallest
+    // snowflake as the next cursor so pagination doesn't depend on collection
+    // insertion order or .last() implementation details.
+    const oldest = page.reduce((result, msg) => {
+      if (!result) return msg;
+      try {
+        return BigInt(msg.id) < BigInt(result.id) ? msg : result;
+      } catch {
+        return msg.createdTimestamp < result.createdTimestamp ? msg : result;
+      }
+    }, null);
+    const nextBefore = oldest?.id ? String(oldest.id) : null;
+    if (!nextBefore || nextBefore === before || page.length < batchSize) break;
+    before = nextBefore;
   }
 
-  return collected;
+  return collected.sort((a, b) =>
+    (Number(b.createdTimestamp) || 0) - (Number(a.createdTimestamp) || 0)
+  );
 }
 
 async function executeTool(name, args = {}, context) {
@@ -1463,10 +1511,16 @@ async function executeTool(name, args = {}, context) {
           if (!message.guild) return { error: 'Not in a guild' };
           const query = String(args.query || '').toLowerCase();
           const requester = message.member || message.author;
-          const channels = [...message.guild.channels.cache.values()]
-            .filter(ch => ch.isTextBased?.())
+          let channelCollection;
+          try {
+            channelCollection = await message.guild.channels.fetch();
+          } catch {
+            channelCollection = message.guild.channels.cache;
+          }
+          const channels = [...(channelCollection?.values?.() || [])]
+            .filter(ch => ch?.isTextBased?.())
             .filter(ch => userCanViewChannel(ch, requester))
-            .filter(ch => !query || ch.name.toLowerCase().includes(query))
+            .filter(ch => !query || String(ch.name || '').toLowerCase().includes(query))
             .slice(0, 50).map(ch => ({ id: ch.id, name: ch.name, type: ch.type }));
           return { count: channels.length, channels };
         }
@@ -2095,7 +2149,11 @@ async function executeTool(name, args = {}, context) {
         return { error: `Unknown tool: ${name}` };
     }
   } catch (error) {
-    return { error: error.message || String(error) };
+    console.error(`[Turbo] Discord/tool operation ${name} failed:`, error);
+    return {
+      error: error.message || String(error),
+      code: error.code || null,
+    };
   }
 }
 
