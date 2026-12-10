@@ -30,10 +30,34 @@ function parseToolArguments(value) {
 }
 
 function toolResultFailed(result) {
-  if (result === null || result === undefined) return true;
-  if (result === false) return true;
+  if (result === null || result === undefined || result === false) return true;
   if (typeof result !== 'object') return false;
-  return result.ok === false || Boolean(result.error);
+  return result.ok === false || result.success === false || Boolean(result.error);
+}
+
+function toolFailureReason(result) {
+  if (result === null || result === undefined) return 'Tool returned no result';
+  if (result === false) return 'Tool returned false';
+  if (typeof result !== 'object') return 'Tool reported failure';
+
+  const details = [];
+  if (typeof result.error === 'string' && result.error.trim()) {
+    details.push(result.error.trim());
+  }
+
+  const stderr = typeof result.stderr === 'string' ? result.stderr.trim() : '';
+  const stdout = typeof result.stdout === 'string' ? result.stdout.trim() : '';
+  const diagnostic = stderr || stdout;
+  const hasFailedStatus = result.ok === false || result.success === false;
+
+  if (hasFailedStatus && Number.isInteger(result.code)) {
+    details.push(`Process exited with code ${result.code}`);
+  }
+  if (diagnostic && !details.some(detail => detail.includes(diagnostic))) {
+    details.push(diagnostic);
+  }
+
+  return details.join(': ') || 'Tool reported failure (no error details were returned)';
 }
 
 function redactSensitiveFields(obj) {
@@ -146,7 +170,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
             tool: toolName,
             detail,
             summary: failed
-              ? `Failed: ${String(toolResult?.error || 'Tool reported failure').slice(0, 180)}`
+              ? `Failed: ${toolFailureReason(toolResult).replace(/\\s+/g, ' ').slice(0, 350)}`
               : 'Done',
           });
         }
@@ -181,4 +205,4 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
   };
 }
 
-export { runAgent, normalizeToolName, parseToolArguments, toolResultFailed };
+export { runAgent, normalizeToolName, parseToolArguments, toolResultFailed, toolFailureReason };
