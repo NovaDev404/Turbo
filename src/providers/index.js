@@ -22,10 +22,15 @@ async function sleep(ms) {
   await new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function withAIKey(operation) {
+async function withAIKey(operation, preferredProvider = null) {
   let lastError = new Error('No usable Ally, Gemini, or OpenRouter keys in preferences.json');
+  const providers = preferredProvider ? [preferredProvider] : PROVIDER_ORDER;
 
-  for (const provider of PROVIDER_ORDER) {
+  if (providers.some(provider => !PROVIDER_ORDER.includes(provider))) {
+    throw new Error(`Unsupported AI provider: ${preferredProvider}`);
+  }
+
+  for (const provider of providers) {
     const currentConfig = readConfig();
     const currentKeys = keysForProvider(currentConfig, provider);
 
@@ -38,6 +43,8 @@ async function withAIKey(operation) {
         const errorDetails = getErrorDetails(error);
         console.error(`[Turbo] ${providerLabel(provider)} key ${index + 1}/${currentKeys.length} failed:`, errorDetails);
 
+        // Rotate a failed key, but keep a running tool conversation on its
+        // original provider so provider-specific tool state is not discarded.
         const latestConfig = readConfig();
         const providerKeys = latestConfig[provider];
         if (Array.isArray(providerKeys) && providerKeys.includes(key)) {
@@ -51,7 +58,7 @@ async function withAIKey(operation) {
   throw lastError;
 }
 
-async function createChatCompletion({ messages, tools = [], tool_choice = 'auto' }) {
+async function createChatCompletion({ messages, tools = [], tool_choice = 'auto', provider: preferredProvider = null }) {
   return withAIKey(async (provider, key, model) => {
     const client = createProviderClient(provider, key);
     const request = {
@@ -79,7 +86,7 @@ async function createChatCompletion({ messages, tools = [], tool_choice = 'auto'
       message,
       response,
     };
-  });
+  }, preferredProvider);
 }
 
 async function withGeminiKeyRetry(operation) {
