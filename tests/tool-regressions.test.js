@@ -12,6 +12,12 @@ import { analyzeImageWithOpenRouter } from '../src/providers/openrouter.js';
 import { analyzeImageWithAlly } from '../src/providers/ally.js';
 
 import {
+  VISION_PROVIDER_ORDER,
+  runVisionFallback,
+  normalizeVisionDescription,
+} from '../src/providers/index.js';
+
+import {
   normalizeToolName,
   parseToolArguments,
   toolResultFailed,
@@ -20,6 +26,7 @@ import {
 
 import {
   analyzeDiscordMessageImages,
+  detectImageMimeType,
   fetchAttachmentBuffer,
   fetchChannelMessages,
   isDiscordAttachmentUrlExpired,
@@ -68,6 +75,80 @@ test('Ally vision sends OpenAI-compatible multimodal content to the Personal API
   }
 });
 
+
+test('vision provider treats no-image acknowledgements as failures', () => {
+  assert.throws(
+    () => normalizeVisionDescription(
+      "I don't see an image attached to your message.",
+      'ally',
+    ),
+    error => error.code === 'VISION_INPUT_NOT_RECEIVED' && error.status === 502,
+  );
+  assert.equal(
+    normalizeVisionDescription('A bicycle is parked outside.', 'openrouter'),
+    'A bicycle is parked outside.',
+  );
+});
+
+test('vision fallback skips Ally text-only acknowledgement and continues to OpenRouter', async () => {
+  const attempts = [];
+  const imageBytes = Buffer.from('verified-image-bytes');
+  const result = await runVisionFallback({
+    prompt: 'What is shown?',
+    mimeType: 'image/png',
+    base64Data: imageBytes.toString('base64'),
+    providers: [
+      {
+        provider: 'ally',
+        keys: ['ally-test-key'],
+        model: 'ally-2',
+        analyze: async request => {
+          attempts.push('ally');
+          assert.equal(
+            Buffer.from(request.base64Data, 'base64').toString(),
+            imageBytes.toString(),
+          );
+          return "I don't see an image attached to your message.";
+        },
+      },
+      {
+        provider: 'openrouter',
+        keys: ['openrouter-test-key'],
+        model: 'nvidia/nemotron-3.5-super-vl:free',
+        analyze: async request => {
+          attempts.push('openrouter');
+          assert.equal(
+            Buffer.from(request.base64Data, 'base64').toString(),
+            imageBytes.toString(),
+          );
+          return 'The image shows a city bicycle.';
+        },
+      },
+    ],
+  });
+
+  assert.deepEqual(attempts, ['ally', 'openrouter']);
+  assert.equal(result.provider, 'openrouter');
+  assert.equal(result.description, 'The image shows a city bicycle.');
+});
+
+test('vision provider priority prefers OpenRouter and Gemini over undocumented Ally chat vision', () => {
+  assert.deepEqual(VISION_PROVIDER_ORDER, ['openrouter', 'gemini', 'ally']);
+});
+
+test('PNG signature validation rejects an HTML error page saved as a PNG', () => {
+  const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(detectImageMimeType(pngSignature, 'image/png; charset=binary', 'IMG_5400.png'), 'image/png');
+
+  assert.throws(
+    () => detectImageMimeType(
+      Buffer.from('<!doctype html><html><body>CDN error</body></html>'),
+      'image/png',
+      'IMG_5400.png',
+    ),
+    error => error.message.includes('HTML/XML rather than image bytes'),
+  );
+});
 
 test('Gemini vision uses the native inline image format and API-key header', async () => {
   const originalFetch = globalThis.fetch;
