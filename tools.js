@@ -30,6 +30,8 @@ const MAX_CONTEXT_MESSAGES = 30;
 const MAX_PROCESS_OUTPUT_BYTES = Number(process.env.MAX_PROCESS_OUTPUT_BYTES || 2 * 1024 * 1024);
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 20000);
 const MAX_REDIRECTS = Number(process.env.MAX_REDIRECTS || 5);
+const ATTACHMENT_FETCH_ATTEMPTS = Math.max(1, Number.parseInt(process.env.ATTACHMENT_FETCH_ATTEMPTS || '3', 10) || 3);
+const ATTACHMENT_FETCH_RETRY_DELAY_MS = Math.max(0, Number.parseInt(process.env.ATTACHMENT_FETCH_RETRY_DELAY_MS || '350', 10) || 0);
 const ALLOWED_DOWNLOAD_DOMAINS = String(process.env.ALLOWED_DOWNLOAD_DOMAINS || '')
   .split(',')
   .map(item => item.trim().toLowerCase())
@@ -147,10 +149,12 @@ async function validateOutboundUrl(inputUrl) {
     if (isPrivateOrLocalIp(hostname)) {
       throw new Error('Blocked private/local IP address');
     }
+    const family = net.isIP(hostname);
     return {
       url: parsed,
       selectedAddress: hostname,
-      selectedFamily: net.isIP(hostname),
+      selectedFamily: family,
+      addresses: [{ address: hostname, family }],
     };
   }
 
@@ -166,25 +170,52 @@ async function validateOutboundUrl(inputUrl) {
   if (addresses.some(record => isPrivateOrLocalIp(record.address))) {
     throw new Error('Resolved to blocked private/local IP address');
   }
-  const selected = addresses.find(record => record.family === 4) || addresses[0];
+  const safeAddresses = [...new Map(
+    addresses.map(record => [record.address + "/" + record.family, {
+      address: record.address,
+      family: record.family,
+    }]),
+  ).values()];
+  const selected = safeAddresses.find(record => record.family === 4) || safeAddresses[0];
   return {
     url: parsed,
     selectedAddress: selected.address,
     selectedFamily: selected.family,
+    addresses: safeAddresses,
   };
 }
 
-function createPinnedDispatcher(hostname, selectedAddress, selectedFamily) {
+function createPinnedDispatcher(hostname, addresses) {
   const expectedHostname = String(hostname || '').toLowerCase();
+  const safeAddresses = Array.isArray(addresses) && addresses.length ? addresses : [];
   return new UndiciAgent({
     connect: {
-      lookup: (lookupHostname, _options, callback) => {
+      // Keep DNS pinning, but let Node try other already-validated public
+      // CDN addresses if the first address is temporarily unreachable.
+      autoSelectFamily: safeAddresses.length > 1,
+      lookup: (lookupHostname, options, callback) => {
         const lowered = String(lookupHostname || '').toLowerCase();
         if (lowered !== expectedHostname) {
-          callback(new Error(`Unexpected DNS lookup hostname: ${lookupHostname}`));
+          callback(new Error('Unexpected DNS lookup hostname: ' + lookupHostname));
           return;
         }
-        callback(null, selectedAddress, selectedFamily);
+
+        const familyMatches = options && options.family
+          ? safeAddresses.filter(record => record.family === options.family)
+          : safeAddresses;
+        const records = familyMatches.length ? familyMatches : safeAddresses;
+
+        if (options && options.all) {
+          callback(null, records);
+          return;
+        }
+
+        const selected = records.find(record => record.family === 4) || records[0];
+        if (!selected) {
+          callback(new Error('No validated DNS address available for ' + lookupHostname));
+          return;
+        }
+        callback(null, selected.address, selected.family);
       },
     },
   });
@@ -205,8 +236,10 @@ async function fetchUrlToBuffer(inputUrl, {
     const isDiscordCdn = current.url.hostname.includes('discord.com') || current.url.hostname.includes('discordapp.net');
     const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
-      current.selectedAddress,
-      current.selectedFamily,
+      current.addresses || [{
+        address: current.selectedAddress,
+        family: current.selectedFamily,
+      }],
     );
     try {
       const response = await fetch(current.url.toString(), {
@@ -235,7 +268,9 @@ async function fetchUrlToBuffer(inputUrl, {
         if (isGitHub && response.status === 403) {
           throw new Error(`GitHub blocked the request (403). The page may require authentication or be private.`);
         }
-        throw new Error(`Download failed (${response.status})`);
+        const error = new Error(`Download failed (${response.status})`);
+        error.status = response.status;
+        throw error;
       }
 
       const contentLength = Number(response.headers.get('content-length'));
