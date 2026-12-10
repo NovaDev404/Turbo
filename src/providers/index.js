@@ -1,5 +1,5 @@
 import { readConfig, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, redactSensitiveFields, normalizeKeys } from './config.js';
-import { createAllyClient, withAllyKey } from './ally.js';
+import { createAllyClient, analyzeImageWithAlly, withAllyKey } from './ally.js';
 import { createGeminiClient, withGeminiKey, retryDelayMs, analyzeImageWithGemini } from './gemini.js';
 import { createOpenRouterClient, withOpenRouterKey, analyzeImageWithOpenRouter } from './openrouter.js';
 
@@ -110,11 +110,28 @@ async function withGeminiKeyRetry(operation) {
 }
 
 async function withVisionKey({ prompt, mimeType, base64Data }) {
-  // Try all Gemini keys first
-  let lastError = new Error('No Gemini or OpenRouter keys available');
+  let lastError = new Error('No Ally, Gemini, or OpenRouter keys available');
   const config = readConfig();
 
-  // Try Gemini vision with all keys
+  // Ally uses the OpenAI-compatible multimodal Chat Completions format.
+  // Keep Gemini and OpenRouter as fallbacks for keys/models without vision access.
+  const allyKeys = keysForProvider(config, 'ally');
+  for (const key of allyKeys) {
+    try {
+      const result = await analyzeImageWithAlly({
+        apiKey: key,
+        model: modelForProvider('ally'),
+        prompt,
+        mimeType,
+        base64Data,
+      });
+      return { description: result, provider: 'ally' };
+    } catch (error) {
+      lastError = error;
+      console.error('[Turbo] Ally vision key failed:', getErrorDetails(error));
+    }
+  }
+
   const geminiKeys = keysForProvider(config, 'gemini');
   for (const key of geminiKeys) {
     try {
@@ -128,12 +145,10 @@ async function withVisionKey({ prompt, mimeType, base64Data }) {
       return { description: result, provider: 'gemini' };
     } catch (error) {
       lastError = error;
-      const errorDetails = getErrorDetails(error);
-      console.error(`[Turbo] Gemini vision key failed:`, errorDetails);
+      console.error('[Turbo] Gemini vision key failed:', getErrorDetails(error));
     }
   }
 
-  // Try OpenRouter vision with all keys
   const openrouterKeys = keysForProvider(config, 'openrouter');
   for (const key of openrouterKeys) {
     try {
@@ -147,8 +162,7 @@ async function withVisionKey({ prompt, mimeType, base64Data }) {
       return { description: result, provider: 'openrouter' };
     } catch (error) {
       lastError = error;
-      const errorDetails = getErrorDetails(error);
-      console.error(`[Turbo] OpenRouter vision key failed:`, errorDetails);
+      console.error('[Turbo] OpenRouter vision key failed:', getErrorDetails(error));
     }
   }
 
@@ -176,6 +190,7 @@ export {
   redactSensitiveFields,
   normalizeKeys,
   retryDelayMs,
+  analyzeImageWithAlly,
   analyzeImageWithGemini,
   analyzeImageWithOpenRouter,
 };
