@@ -1,74 +1,126 @@
 # Turbo
 
-Discord chat agent. Mention it, DM it, or start a message with `Turbo` / `Hey turbo`.
+Turbo is a Discord chat agent for NexSideloading. Mention the bot, DM it, or start a message with `Turbo` or `Hey turbo`.
 
-## Modes
+## Features
 
-- **Everyone**: agent loop with Discord history tools
-- **Owner** (`OWNER_USER_ID`, default `1343335014502498388`): full agent with unlimited tool rounds
-  - web search + page reading
-  - python / bash sandbox (Docker-isolated by default)
-  - sandbox files
-  - image analysis + Discord file attach
-  - web directory management (`/var/www/sideloading/htdocs/bot/`): list, read, write, delete files/folders
+### Available to everyone
 
-## Security
+- **Discord history** — search messages, view recent messages, open a message and list accessible text channels.
+- **Web** — search the web and read public webpages.
+- **Attachments** — list, download, read and analyse Discord attachments, and attach sandbox files to a reply.
+- **NexCerts** — list certificates, retrieve certificate details and check certificate files.
+- **App Store** — browse recently added apps, search apps and retrieve app details.
 
-- File tools (`read_file`, `write_file`, `download_url_file`, etc.) are confined to `sandbox/` directory with path traversal and symlink protection
-- Web directory tools (`list_web_files`, `read_web_file`, `write_web_file`, `delete_web_file`, `delete_web_folder`) are confined to `/var/www/sideloading/htdocs/bot/` with path traversal protection and cannot delete the root directory
-- `run_bash` and `run_python` execute in Docker containers with:
-  - Memory, CPU, process-count and temporary-filesystem limits
-  - Dropped capabilities (`--cap-drop=ALL`) and `no-new-privileges`
-  - Read-only container root filesystem; writable sandbox volume and temporary filesystem
-  - Runs as the host user's UID/GID
-  - Docker bridge networking for outbound internet access (downloads, package installs and API requests)
-  - No host execution fallback unless `ALLOW_HOST_EXECUTION=true` is explicitly enabled
+### Owner tools
 
-Docker bridge networking gives the sandbox internet access, but it is not a network firewall: depending on the host's Docker/firewall configuration, containers may also be able to reach services on private networks or the Docker host. Keep credentials and sensitive files out of the sandbox, and use host firewall rules if private-network access must be blocked.
+The configured owner (`OWNER_USER_ID`) also has access to:
 
-Keep `ENABLE_DOCKER_ISOLATION=true` and `ALLOW_HOST_EXECUTION=false` in production. If Docker is unavailable, Turbo refuses to execute commands rather than silently running them on the host.
+- **Shell and Python** — execute commands and Python code inside the Docker-isolated sandbox.
+- **Sandbox files** — list, read, write and delete files.
+- **Downloads** — download public HTTP/HTTPS files into the sandbox.
+- **Website publishing** — publish sandbox files and manage files under `/var/www/sideloading/htdocs/bot/`.
+- **API key checks** — check configured Gemini and OpenRouter keys.
+
+The agent allows up to 100 tool rounds per request by default. Change this with `MAX_TOOL_ROUNDS`.
+
+## Requirements
+
+- Node.js 18 or newer.
+- Python 3.
+- Docker for the isolated shell and Python tools (recommended and enabled by default).
+- A Discord bot token with the required Gateway intents enabled.
+- Gemini and/or OpenRouter API keys.
 
 ## Setup
 
+Clone the repository and install its Node.js and Python dependencies:
+
 ```bash
-cd /home/novadev/server/Turbo
+git clone https://github.com/NovaDev404/Turbo.git
+cd Turbo
+
 npm install
+
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
 cp .env.example .env
 cp preferences.example.json preferences.json
 ```
 
-Edit `.env` and `preferences.json`, then:
+Edit `.env` and `preferences.json`:
+
+- Set `DISCORD_TOKEN` to your Discord bot token.
+- Set `OWNER_USER_ID` to the Discord user ID that should receive owner-only tools.
+- Set `AI_CHAT_SERVER_ID` if the bot should only respond in one server.
+- Add your Gemini and/or OpenRouter API keys to `preferences.json`, or use the supported environment variables.
+
+The web search helper automatically uses `.venv/bin/python` when the project virtual environment exists. Set `TURBO_PYTHON` to override the Python executable.
+
+Start the Discord bot:
 
 ```bash
 npm start
 ```
 
-## Web Publishing Setup
+## HTTP API
 
-To enable web directory tools (owner only), set up the web directory:
+The optional HTTP API is separate from the Discord bot. It exposes:
+
+- `POST /chat` — streaming chat responses.
+- `GET /health` — a basic service health check.
+
+The `/chat` endpoint requires a bearer token. Generate a strong token:
+
+```bash
+openssl rand -hex 32
+```
+
+Put the generated value in `TURBO_API_TOKEN` in `.env`. The API refuses to start when the token is missing or shorter than 32 characters.
+
+Optional API settings:
+
+- `API_PORT` — listening port (default: `3001`).
+- `API_CORS_ORIGINS` — comma-separated browser origins permitted to make cross-origin requests. Leave empty to deny cross-origin browser access.
+- `API_RATE_LIMIT_MAX` — maximum `/chat` requests per client IP per window (default: `20`).
+- `API_RATE_LIMIT_WINDOW_MS` — rate-limit window in milliseconds (default: `60000`).
+
+Run the API separately:
+
+```bash
+npm run api
+```
+
+**Keep `TURBO_API_TOKEN` private. Never put it in client-side JavaScript, a public website bundle or a mobile app.** Browser applications should call their own authenticated backend, which can then call Turbo's API.
+
+## Security
+
+- Owner-only tools are checked against `OWNER_USER_ID` in the tool execution layer as well as when tools are offered to the model.
+- Sandbox and website file operations enforce root-directory boundaries and symlink-aware path checks.
+- Shell and Python execution use Docker by default, with memory, CPU, process-count and temporary-filesystem limits, dropped Linux capabilities, `no-new-privileges`, a read-only container root filesystem and a non-root UID/GID.
+- Docker bridge networking allows sandbox processes to access the internet. It is not an egress firewall: depending on the host's Docker/firewall configuration, a container may also reach private-network services or the Docker host. Keep secrets and sensitive files out of the sandbox, and use host firewall rules when private-network access must be blocked.
+- Host execution is disabled by default. Keep `ENABLE_DOCKER_ISOLATION=true` and `ALLOW_HOST_EXECUTION=false` in production. If Docker is unavailable, Turbo refuses to execute commands rather than silently running them on the host.
+- Outbound URL downloads and webpage reads allow HTTP/HTTPS only, reject private/local IP destinations, pin resolved addresses and validate redirect destinations.
+- The HTTP API requires bearer authentication, applies a per-IP rate limit and limits JSON request size. CORS is restricted to `API_CORS_ORIGINS`.
+
+## Website publishing setup
+
+To enable owner-only website file tools, create the target directory and grant access to the user running Turbo:
 
 ```bash
 sudo mkdir -p /var/www/sideloading/htdocs/bot
-sudo chown novadev:novadev /var/www/sideloading/htdocs/bot
+sudo chown <bot-user>:<bot-group> /var/www/sideloading/htdocs/bot
 sudo chmod 755 /var/www/sideloading/htdocs/bot
 ```
 
-Replace `novadev:novadev` with the user running the bot.
-
-### Web Directory Tools (Owner Only)
-
-- `list_web_files` - Browse files/folders in `/var/www/sideloading/htdocs/bot/`
-- `read_web_file` - Read a file from the web directory
-- `write_web_file` - Create or edit a file directly in the web directory
-- `delete_web_file` - Delete a file from the web directory
-- `delete_web_folder` - Delete a folder and all its contents
-- `publish_to_web` - Copy a file from sandbox to the web directory
-
-All web directory operations are confined to `/var/www/sideloading/htdocs/bot/` with path traversal protection.
+Replace `<bot-user>:<bot-group>` with the service account that runs Turbo.
 
 ## Running with PM2
 
-To run the bot as a persistent service with PM2:
+To run the bot as a persistent service:
 
 ```bash
 npm install -g pm2
@@ -78,14 +130,16 @@ pm2 startup
 ```
 
 Useful PM2 commands:
-- `pm2 logs turbo` — view logs
-- `pm2 restart turbo` — restart the bot
-- `pm2 stop turbo` — stop the bot
-- `pm2 delete turbo` — remove from PM2
+
+- `pm2 logs turbo` — view logs.
+- `pm2 restart turbo` — restart the bot.
+- `pm2 stop turbo` — stop the bot.
+- `pm2 delete turbo` — remove it from PM2.
 
 ## Notes
 
-- Gemini is preferred, OpenRouter is fallback
-- Keys live in Turbo's own `preferences.json`
-- Sandbox files go in `sandbox/`
-- Docker image defaults to `python:3` (Debian-based, includes curl/wget/bash, ~350MB uncompressed); customize via `DOCKER_IMAGE` env var
+- Gemini is tried before OpenRouter; configured fallback keys are rotated after provider errors.
+- Provider keys and model preferences are stored in `preferences.json` unless supplied through environment variables.
+- Sandbox files are stored in `sandbox/`.
+- The default Docker image is `python:3`. Override it with `DOCKER_IMAGE` if your workload needs a different runtime.
+- Python helper dependencies are listed in `requirements.txt`.
