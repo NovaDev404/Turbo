@@ -1430,7 +1430,7 @@ async function analyzeDiscordMessageImages(context, {
         || attachmentContentType(candidate.attachment)
         || candidate.summary?.content_type
         || null;
-      const mimeType = normalizeImageMime(contentType, filename);
+      const mimeType = detectImageMimeType(buffer, contentType, filename);
       const userRequest = String(prompt || '').trim();
       const visionPrompt = [
         'Analyse the attached image and describe the actual visible content. Do not claim that no image was provided.',
@@ -1500,7 +1500,7 @@ function isImageAttachment(contentType, extension, filename = '') {
 }
 
 function normalizeImageMime(contentType, filename = '') {
-  const type = String(contentType || '').toLowerCase();
+  const type = String(contentType || '').split(';', 1)[0].trim().toLowerCase();
   if (type.startsWith('image/') && type !== 'image/svg+xml') return type;
   const extension = path.extname(String(filename || '')).toLowerCase();
   if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg';
@@ -1511,6 +1511,48 @@ function normalizeImageMime(contentType, filename = '') {
   if (extension === '.avif') return 'image/avif';
   if (extension === '.heic' || extension === '.heif') return 'image/heic';
   return 'image/png';
+}
+
+function detectImageMimeType(buffer, contentType = '', filename = '') {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('Image attachment is empty');
+  }
+
+  const prefix = buffer.subarray(0, 512).toString('utf8').replace(/^\uFEFF/, '').trimStart().toLowerCase();
+  if (/^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<\?xml)/i.test(prefix)) {
+    throw new Error('Downloaded attachment contains HTML/XML rather than image bytes. The CDN may have returned an error page.');
+  }
+
+  const isPng = buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const ascii = buffer.length >= 12 ? buffer.subarray(0, 16).toString('ascii') : '';
+  const isGif = ascii.startsWith('GIF87a') || ascii.startsWith('GIF89a');
+  const isWebp = ascii.startsWith('RIFF') && ascii.slice(8, 12) === 'WEBP';
+  const isBmp = ascii.startsWith('BM');
+  const isoBrand = buffer.length >= 12 && ascii.slice(4, 8) === 'ftyp' ? ascii.slice(8, 12) : '';
+  const detected = isPng ? 'image/png'
+    : isJpeg ? 'image/jpeg'
+      : isGif ? 'image/gif'
+        : isWebp ? 'image/webp'
+          : isBmp ? 'image/bmp'
+            : ['avif', 'avis'].includes(isoBrand) ? 'image/avif'
+              : ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(isoBrand) ? 'image/heic'
+                : null;
+
+  if (detected) return detected;
+
+  const declared = String(contentType || '').split(';', 1)[0].trim().toLowerCase();
+  const extension = path.extname(String(filename || '')).toLowerCase();
+  const expected = declared.startsWith('image/') ? declared : normalizeImageMime('', filename);
+
+  if (expected === 'image/png' && extension === '.png') {
+    throw new Error('Attachment is named or labelled as PNG, but its bytes do not contain a valid PNG signature.');
+  }
+  if (expected === 'image/jpeg' && ['.jpg', '.jpeg'].includes(extension)) {
+    throw new Error('Attachment is named or labelled as JPEG, but its bytes do not contain a valid JPEG signature.');
+  }
+
+  return expected;
 }
 
 function toolDef(name, description, parameters, required = []) {
@@ -2207,12 +2249,13 @@ async function executeTool(name, args = {}, context) {
             if (buffer.length > MAX_IMAGE_BYTES) return { ...meta, kind: 'image', error: 'Image is too large to analyze' };
             const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
             try {
+              const mimeType = detectImageMimeType(buffer, contentType, meta.name || meta.path);
               const { description, provider } = await withVisionKey({
                 prompt,
-                mimeType: normalizeImageMime(contentType, meta.name),
+                mimeType,
                 base64Data: buffer.toString('base64'),
               });
-              return { ...meta, kind: 'image', description, provider };
+              return { ...meta, kind: 'image', description, provider, mime_type: mimeType };
             } catch (error) {
               return { ...meta, kind: 'image', error: error.message || String(error) };
             }
@@ -2264,6 +2307,17 @@ async function executeTool(name, args = {}, context) {
             return { path: savedPath, attachment_id: attachmentId, error: 'Image is too large to analyze' };
           }
 
+          try {
+            mimeType = detectImageMimeType(buffer, mimeType, sourceName);
+          } catch (error) {
+            return {
+              path: savedPath,
+              attachment_id: attachmentId,
+              bytes: buffer.length,
+              error: error.message || String(error),
+            };
+          }
+
           const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
           try {
             const { description, provider } = await withVisionKey({
@@ -2271,7 +2325,14 @@ async function executeTool(name, args = {}, context) {
               mimeType,
               base64Data: buffer.toString('base64'),
             });
-            return { description, source: sourceName, provider, ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
+            return {
+              description,
+              source: sourceName,
+              provider,
+              bytes: buffer.length,
+              mime_type: mimeType,
+              ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}),
+            };
           } catch (error) {
             return { error: error.message || String(error), ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
           }
@@ -2487,6 +2548,8 @@ export {
   ROOT,
   MAX_DOWNLOAD_BYTES,
   MAX_IMAGE_BYTES,
+  normalizeImageMime,
+  detectImageMimeType,
   MAX_CONTEXT_MESSAGES,
   DOCKER_IMAGE,
   DOCKER_MEMORY_LIMIT,
