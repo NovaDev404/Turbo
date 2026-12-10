@@ -1,9 +1,8 @@
+import 'dotenv/config';
 import { Client, GatewayIntentBits, Partials } from 'discord.js';
-import dotenv from 'dotenv';
 import { runAgent } from './agent.js';
 import { OWNER_USER_ID } from './tools.js';
 
-dotenv.config();
 
 const client = new Client({
   intents: [
