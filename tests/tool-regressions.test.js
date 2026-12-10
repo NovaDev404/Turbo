@@ -178,9 +178,10 @@ test('Discord message history paginates without repeating or skipping messages',
     },
   };
 
-  const results = await fetchChannelMessages(channel, { limit: 125 });
+  const { messages: results, scanned } = await fetchChannelMessages(channel, { limit: 125 });
 
   assert.equal(results.length, 125);
+  assert.equal(scanned, 125);
   assert.equal(new Set(results.map(message => message.id)).size, 125);
   assert.equal(requests.length, 2);
   assert.equal(requests[0].limit, 100);
@@ -240,4 +241,31 @@ test('Discord DM history is limited to the participating user and DM channel', a
     ...message,
     channelId: 'another-dm',
   }), false);
+});
+
+
+test('Discord author filters cannot exceed the requested scan limit', async () => {
+  let requestCount = 0;
+  const channel = {
+    messages: {
+      async fetch({ limit }) {
+        requestCount += 1;
+        const page = Array.from({ length: limit }, (_, index) => ({
+          id: String(5000 - index),
+          author: { id: 'someone-else' },
+          createdTimestamp: 100 - index,
+        }));
+        return new Map(page.map(message => [message.id, message]));
+      },
+    },
+  };
+
+  const { messages, scanned } = await fetchChannelMessages(channel, {
+    scan: 50,
+    authorId: 'wanted-author',
+  });
+
+  assert.deepEqual(messages, []);
+  assert.equal(scanned, 50);
+  assert.equal(requestCount, 1);
 });
