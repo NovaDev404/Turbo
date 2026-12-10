@@ -6,6 +6,8 @@ import {
   toGeminiInput,
 } from '../src/providers/gemini.js';
 
+import { analyzeImageWithAlly } from '../src/providers/ally.js';
+
 import {
   normalizeToolName,
   parseToolArguments,
@@ -17,6 +19,46 @@ import {
   fetchChannelMessages,
   userCanReadChannelHistory,
 } from '../tools.js';
+
+test('Ally vision sends OpenAI-compatible multimodal content to the Personal API route', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedRequest;
+
+  globalThis.fetch = async (url, options) => {
+    capturedRequest = { url, options, body: JSON.parse(options.body) };
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          choices: [{ message: { content: 'The image shows a blue bicycle.' } }],
+        });
+      },
+    };
+  };
+
+  try {
+    const description = await analyzeImageWithAlly({
+      apiKey: 'ally_usr_test_key',
+      model: 'ally-2',
+      prompt: 'What is in this picture?',
+      mimeType: 'image/jpeg',
+      base64Data: 'dGVzdA==',
+    });
+
+    assert.equal(description, 'The image shows a blue bicycle.');
+    assert.equal(capturedRequest.url, 'https://ally.nabzclan.vip/v1/chat/completions');
+    assert.equal(capturedRequest.options.headers.Authorization, 'Bearer ally_usr_test_key');
+    assert.equal(capturedRequest.body.model, 'ally-2');
+    assert.equal(capturedRequest.body.messages[0].content[0].text, 'What is in this picture?');
+    assert.equal(
+      capturedRequest.body.messages[0].content[1].image_url.url,
+      'data:image/jpeg;base64,dGVzdA==',
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('Gemini Interactions tool steps retain signatures and opaque fields', () => {
   const functionCall = {
