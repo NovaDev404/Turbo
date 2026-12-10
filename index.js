@@ -7,7 +7,7 @@ const client = createDiscordClient();
 
 const AI_CHAT_SERVER_ID = process.env.AI_CHAT_SERVER_ID;
 
-client.once('ready', () => {
+client.once('clientReady', () => {
   console.log(`Turbo is ready! Logged in as ${client.user.tag}`);
 });
 
