@@ -1,0 +1,300 @@
+import { modelForProvider } from './config.js';
+
+const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
+
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map(part => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
+  }
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return content == null ? '' : String(content);
+}
+
+function geminiTextContent(text) {
+  return [{ type: 'text', text }];
+}
+
+function sanitizeGeminiSchema(schema) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+    return { type: 'object', properties: {} };
+  }
+  const clean = {};
+  if (typeof schema.type === 'string') clean.type = schema.type;
+  if (typeof schema.description === 'string') clean.description = schema.description;
+  if (Array.isArray(schema.enum)) clean.enum = schema.enum;
+  if (Array.isArray(schema.required)) clean.required = schema.required.filter(name => typeof name === 'string');
+  if (schema.properties && typeof schema.properties === 'object') {
+    clean.properties = {};
+    for (const [name, value] of Object.entries(schema.properties)) {
+      clean.properties[name] = sanitizeGeminiSchema(value);
+    }
+  }
+  if (schema.items) clean.items = sanitizeGeminiSchema(schema.items);
+  if (!clean.type) clean.type = schema.properties ? 'object' : 'string';
+  return clean;
+}
+
+function toGeminiTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return undefined;
+  return tools.map(tool => {
+    const fn = tool?.function && typeof tool.function === 'object' ? tool.function : tool;
+    return {
+      type: 'function',
+      name: fn.name,
+      description: fn.description || '',
+      parameters: sanitizeGeminiSchema(fn.parameters || { type: 'object', properties: {} }),
+    };
+  }).filter(tool => tool.name);
+}
+
+function cloneGeminiStep(step) {
+  if (!step || typeof step !== 'object') return null;
+  if (!['thought', 'function_call', 'model_output'].includes(step.type)) return null;
+  const cloned = { type: step.type };
+  if (typeof step.id === 'string' && step.id) cloned.id = step.id;
+  if (typeof step.signature === 'string' && step.signature) cloned.signature = step.signature;
+  if (typeof step.name === 'string' && step.name) cloned.name = step.name;
+  if (step.arguments && typeof step.arguments === 'object') cloned.arguments = step.arguments;
+  if (step.content !== undefined) {
+    cloned.content = Array.isArray(step.content)
+      ? step.content
+      : geminiTextContent(messageText(step.content));
+  }
+  return cloned;
+}
+
+function toGeminiInput(messages) {
+  const input = [];
+  const systemParts = [];
+  const callNames = new Map();
+
+  for (const message of (Array.isArray(messages) ? messages : []).filter(Boolean)) {
+    if (message.role === 'system') {
+      const text = messageText(message.content).trim();
+      if (text) systemParts.push(text);
+      continue;
+    }
+
+    if (message.role === 'user') {
+      const text = messageText(message.content).trim();
+      if (text) input.push({ type: 'user_input', content: geminiTextContent(text) });
+      continue;
+    }
+
+    if (message.role === 'assistant') {
+      if (Array.isArray(message.geminiSteps) && message.geminiSteps.length) {
+        for (const step of message.geminiSteps) {
+          const cloned = cloneGeminiStep(step);
+          if (!cloned) continue;
+          input.push(cloned);
+          if (cloned.type === 'function_call' && cloned.id && cloned.name) {
+            callNames.set(cloned.id, cloned.name);
+          }
+        }
+        continue;
+      }
+
+      const text = messageText(message.content).trim();
+      if (text) input.push({ type: 'model_output', content: geminiTextContent(text) });
+      continue;
+    }
+
+    if (message.role === 'tool') {
+      const toolName = callNames.get(message.tool_call_id);
+      if (toolName) {
+        input.push({
+          type: 'function_output',
+          id: message.tool_call_id,
+          name: toolName,
+          output: messageText(message.content),
+        });
+      }
+      continue;
+    }
+  }
+
+  return {
+    input,
+    systemInstruction: systemParts.join('\n\n'),
+  };
+}
+
+function retryDelayMs(errorBody, response) {
+  const retryAfter = Number(response.headers.get('retry-after'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(15000, retryAfter * 1000);
+  const message = String(errorBody?.message || '');
+  const seconds = Number((message.match(/retry in (\d+(?:\.\d+)?)s/i) || [])[1]);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(15000, Math.ceil(seconds * 1000) + 250);
+  return 4000;
+}
+
+async function sleep(ms) {
+  await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function geminiStepsFromInteraction(interaction) {
+  return (Array.isArray(interaction?.steps) ? interaction.steps : []).filter(step =>
+    step && ['thought', 'function_call', 'model_output'].includes(step.type)
+  );
+}
+
+function interactionToChatCompletion(interaction) {
+  const modelSteps = geminiStepsFromInteraction(interaction);
+  const texts = [];
+  const toolCalls = [];
+
+  for (const step of modelSteps) {
+    if (step.type === 'model_output') {
+      const text = messageText(step.content).trim();
+      if (text) texts.push(text);
+    }
+    if (step.type === 'function_call' && step.name) {
+      if (!step.id) step.id = `gemini-${step.name}-${toolCalls.length}`;
+      toolCalls.push({
+        id: step.id,
+        type: 'function',
+        signature: step.signature,
+        function: {
+          name: step.name,
+          arguments: JSON.stringify(step.arguments || {}),
+        },
+      });
+    }
+  }
+
+  return {
+    id: interaction.id,
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: texts.join('\n') || null,
+        tool_calls: toolCalls.length ? toolCalls : undefined,
+        geminiSteps: modelSteps,
+        geminiInteractionId: interaction.id,
+      },
+      finish_reason: toolCalls.length ? 'tool_calls' : 'stop',
+    }],
+    usage: {
+      prompt_tokens: interaction.usage?.total_input_tokens,
+      completion_tokens: interaction.usage?.total_output_tokens,
+      total_tokens: interaction.usage?.total_tokens,
+    },
+  };
+}
+
+function createGeminiClient(apiKey) {
+  return {
+    chat: {
+      completions: {
+        create: async body => {
+          const { input, systemInstruction } = toGeminiInput(body.messages);
+          if (!input.length) throw new Error('Gemini request has no input messages');
+
+          const payload = {
+            model: body.model || process.env.GEMINI_MODEL || 'gemini-flash-lite-latest',
+            store: false,
+            stream: false,
+            input,
+            tools: toGeminiTools(body.tools),
+          };
+          if (systemInstruction) payload.system_instruction = systemInstruction;
+          if (body.max_tokens) {
+            payload.generation_config = { max_output_tokens: body.max_tokens };
+          }
+
+          let parsed = {};
+          let response;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
+              body: JSON.stringify(payload),
+            });
+
+            const responseBody = await response.text();
+            try {
+              parsed = responseBody ? JSON.parse(responseBody) : {};
+            } catch {
+              parsed = { message: responseBody };
+            }
+
+            if (response.ok) break;
+            if (response.status === 429 && attempt < 3) {
+              const waitMs = retryDelayMs(parsed.error || parsed, response);
+              console.log(`[Turbo] Gemini rate limited. Retrying in ${Math.ceil(waitMs / 1000)}s.`);
+              await sleep(waitMs);
+              continue;
+            }
+
+            const error = new Error(parsed.error?.message || parsed.message || `Gemini request failed (${response.status})`);
+            error.status = response.status;
+            error.statusCode = response.status;
+            error.error = parsed.error || parsed;
+            throw error;
+          }
+
+          if (parsed.status && parsed.status !== 'completed' && parsed.status !== 'requires_action') {
+            const error = new Error(parsed.error?.message || `Gemini interaction ${parsed.status}`);
+            error.status = 502;
+            error.error = parsed;
+            throw error;
+          }
+
+          return interactionToChatCompletion(parsed);
+        },
+      },
+    },
+  };
+}
+
+async function analyzeImageWithGemini({ apiKey, model, prompt, mimeType, base64Data }) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const response = await fetch(`${url}?key=${encodeURIComponent(apiKey)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{
+        role: 'user',
+        parts: [
+          { text: prompt || 'Describe this image in detail.' },
+          { inline_data: { mime_type: mimeType, data: base64Data } },
+        ],
+      }],
+    }),
+  });
+
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(body.error?.message || `Gemini vision failed (${response.status})`);
+  }
+
+  const parts = body.candidates?.[0]?.content?.parts || [];
+  return parts.map(part => part.text || '').filter(Boolean).join('\n') || '';
+}
+
+async function withGeminiKey(operation) {
+  const { readConfig, keysForProvider } = await import('./config.js');
+  const config = readConfig();
+  const keys = keysForProvider(config, 'gemini');
+  let lastError = new Error('No Gemini keys available');
+  for (const key of keys) {
+    try {
+      return await operation(key, modelForProvider('gemini'));
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
+export {
+  createGeminiClient,
+  analyzeImageWithGemini,
+  withGeminiKey,
+  retryDelayMs,
+};

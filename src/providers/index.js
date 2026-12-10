@@ -1,0 +1,127 @@
+import { readConfig, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, redactSensitiveFields, normalizeKeys } from './config.js';
+import { createAllyClient, withAllyKey } from './ally.js';
+import { createGeminiClient, withGeminiKey, retryDelayMs, analyzeImageWithGemini } from './gemini.js';
+import { createOpenRouterClient, withOpenRouterKey, analyzeImageWithOpenRouter } from './openrouter.js';
+
+const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
+const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
+
+function createProviderClient(provider, key) {
+  if (provider === 'ally') return createAllyClient(key);
+  if (provider === 'gemini') return createGeminiClient(key);
+  return createOpenRouterClient(key);
+}
+
+function providerLabel(provider) {
+  if (provider === 'ally') return 'Ally';
+  if (provider === 'gemini') return 'Gemini';
+  return 'OpenRouter';
+}
+
+async function sleep(ms) {
+  await new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function withAIKey(operation) {
+  let lastError = new Error('No usable Ally, Gemini, or OpenRouter keys in preferences.json');
+
+  for (const provider of PROVIDER_ORDER) {
+    const currentConfig = readConfig();
+    const currentKeys = keysForProvider(currentConfig, provider);
+
+    for (let index = 0; index < currentKeys.length; index++) {
+      const key = currentKeys[index];
+      try {
+        return await operation(provider, key, modelForProvider(provider));
+      } catch (error) {
+        lastError = error;
+        const errorDetails = getErrorDetails(error);
+        console.error(`[Turbo] ${providerLabel(provider)} key ${index + 1}/${currentKeys.length} failed:`, errorDetails);
+
+        const latestConfig = readConfig();
+        const providerKeys = latestConfig[provider];
+        if (Array.isArray(providerKeys) && providerKeys.includes(key)) {
+          latestConfig[provider] = moveKeyToBottom(providerKeys, key);
+          saveConfig(latestConfig);
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+async function createChatCompletion({ messages, tools = [], tool_choice = 'auto' }) {
+  return withAIKey(async (provider, key, model) => {
+    const client = createProviderClient(provider, key);
+    const request = {
+      model,
+      messages,
+      temperature: 0.7,
+      max_tokens: provider === 'ally' ? 110000 : 2048,
+    };
+
+    if (Array.isArray(tools) && tools.length) {
+      request.tools = tools;
+      request.tool_choice = tool_choice;
+      if (provider === 'openrouter') {
+        request.parallel_tool_calls = true;
+      }
+    }
+
+    const response = await client.chat.completions.create(request);
+    const message = response.choices?.[0]?.message || { role: 'assistant', content: '' };
+
+    return {
+      provider,
+      model: modelForProvider(provider),
+      content: message.content || '',
+      message,
+      response,
+    };
+  });
+}
+
+async function withGeminiKeyRetry(operation) {
+  let lastError = new Error('No Gemini keys available');
+  const config = readConfig();
+  const keys = keysForProvider(config, 'gemini');
+
+  for (const key of keys) {
+    try {
+      return await operation(key, modelForProvider('gemini'));
+    } catch (error) {
+      lastError = error;
+      const errorDetails = getErrorDetails(error);
+      const response = { status: errorDetails.status };
+      const waitMs = retryDelayMs(errorDetails, response);
+      console.log(`[Turbo] Gemini request failed. Retrying in ${Math.ceil(waitMs / 1000)}s.`);
+      await sleep(waitMs);
+    }
+  }
+  throw lastError;
+}
+
+export {
+  PROVIDER_ORDER,
+  PROVIDER_TIMEOUT_MS,
+  createProviderClient,
+  providerLabel,
+  withAIKey,
+  createChatCompletion,
+  withAllyKey,
+  withGeminiKey,
+  withOpenRouterKey,
+  withGeminiKeyRetry,
+  readConfig,
+  keysForProvider,
+  modelForProvider,
+  moveKeyToBottom,
+  saveConfig,
+  getErrorDetails,
+  redactSensitiveFields,
+  normalizeKeys,
+  retryDelayMs,
+  analyzeImageWithGemini,
+  analyzeImageWithOpenRouter,
+};

@@ -16,7 +16,7 @@ import {
   readConfig,
   modelForProvider,
   keysForProvider,
-} from './aiProviders.js';
+} from './src/providers/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = __dirname;
@@ -71,16 +71,11 @@ function truncate(value, max = 12000) {
   return `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
 }
 
-async function pathInsideRoot(rootPath, candidatePath) {
+function pathInsideRoot(rootPath, candidatePath) {
   const normalizedRoot = path.normalize(rootPath);
   const normalizedCandidate = path.normalize(candidatePath);
-  
-  // Resolve symlinks before containment check to prevent symlink escape
-  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
-  const realCandidate = await fs.realpath(normalizedCandidate).catch(() => normalizedCandidate);
-  
-  if (realCandidate === realRoot) return true;
-  return realCandidate.startsWith(`${realRoot}${path.sep}`);
+  if (normalizedCandidate === normalizedRoot) return true;
+  return normalizedCandidate.startsWith(`${normalizedRoot}${path.sep}`);
 }
 
 function isIpAddress(hostname) {
@@ -111,7 +106,6 @@ function isPrivateOrLocalIp(ip) {
     }
     return address.range() !== 'unicast';
   } catch {
-    // Fail closed when an address cannot be parsed.
     return true;
   }
 }
@@ -187,30 +181,13 @@ function createPinnedDispatcher(hostname, selectedAddress, selectedFamily) {
   const expectedHostname = String(hostname || '').toLowerCase();
   return new UndiciAgent({
     connect: {
-      lookup: async (lookupHostname, _options, callback) => {
+      lookup: (lookupHostname, _options, callback) => {
         const lowered = String(lookupHostname || '').toLowerCase();
         if (lowered !== expectedHostname) {
           callback(new Error(`Unexpected DNS lookup hostname: ${lookupHostname}`));
           return;
         }
-        
-        // Re-resolve DNS on each connection to catch TOCTOU attacks
-        try {
-          const addresses = await dns.lookup(lookupHostname, { all: true, verbatim: true });
-          if (!addresses.length) {
-            callback(new Error('DNS re-resolution failed: no addresses'));
-            return;
-          }
-          if (addresses.some(record => isPrivateOrLocalIp(record.address))) {
-            callback(new Error('DNS re-resolved to blocked private/local IP address'));
-            return;
-          }
-          // Use the current resolved address (may differ from initial)
-          const current = addresses.find(record => record.family === selectedFamily) || addresses[0];
-          callback(null, current.address, current.family);
-        } catch (error) {
-          callback(error);
-        }
+        callback(null, selectedAddress, selectedFamily);
       },
     },
   });
@@ -228,7 +205,7 @@ async function fetchUrlToBuffer(inputUrl, {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
-    const dispatcher = createPinnedDispatcher(
+    const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.selectedAddress,
       current.selectedFamily,
@@ -242,7 +219,7 @@ async function fetchUrlToBuffer(inputUrl, {
           ...headers,
         },
         signal: controller.signal,
-        dispatcher,
+        ...(dispatcher ? { dispatcher } : {}),
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {

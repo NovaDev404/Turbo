@@ -4,8 +4,8 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs, createProviderClient, redactSensitiveFields } from './aiProviders.js';
-import { buildWebSystemPrompt } from './systemPrompt.js';
+import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs, createProviderClient, redactSensitiveFields } from '../providers/index.js';
+import { buildWebSystemPrompt } from '../prompts/system.js';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
