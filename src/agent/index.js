@@ -181,4 +181,4 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
   };
 }
 
-export { runAgent };
+export { runAgent, normalizeToolName, parseToolArguments, toolResultFailed };
