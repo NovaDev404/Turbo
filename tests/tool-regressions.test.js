@@ -373,7 +373,10 @@ test('OpenRouter vision treats empty model output as a provider failure', async 
 });
 test('incoming Discord images are sent as base64 bytes to the vision provider', async () => {
   const originalFetch = globalThis.fetch;
-  const imageBytes = Buffer.from('actual-image-payload');
+  const imageBytes = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('actual-image-payload'),
+  ]);
   let visionRequest = null;
   let downloadedUrl = null;
 
