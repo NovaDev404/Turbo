@@ -507,7 +507,7 @@ async function checkAllyApiKey(apiKey, model) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const response = await fetch('https://ally.nabzclan.vip/api/collective/v1/chat/completions', {
+    const response = await fetch('https://ally.nabzclan.vip/v1/chat/completions', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
