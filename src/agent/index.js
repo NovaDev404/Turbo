@@ -46,6 +46,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
   const isOwner = String(user.id) === String(OWNER_USER_ID);
   const tools = getToolsForUser(user.id);
   const systemPrompt = buildAgentSystemPrompt(user, isOwner, isSupportChannel);
+  const outboundFiles = [];
 
   let messages = [
     { role: 'system', content: systemPrompt },
@@ -55,7 +56,6 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
   let rounds = 0;
   let provider = null;
   let model = null;
-  let files = [];
 
   while (rounds < MAX_TOOL_ROUNDS) {
     rounds += 1;
@@ -80,7 +80,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
           model,
           rounds,
           isOwner,
-          files,
+          files: outboundFiles,
         };
       }
 
@@ -99,10 +99,11 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
 
         let toolResult;
         try {
-          toolResult = await executeTool({
-            name: toolName,
-            args: toolArgs,
-            context: { client, message, contextMessages },
+          toolResult = await executeTool(toolName, toolArgs, {
+            client,
+            message,
+            contextMessages,
+            outboundFiles,
           });
         } catch (error) {
           toolResult = { error: error.message || String(error) };
@@ -124,10 +125,6 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
           tool_call_id: toolCall.id,
           content: serialized,
         });
-
-        if (toolResult.files) {
-          files.push(...toolResult.files);
-        }
       }
     } catch (error) {
       console.error('Agent error:', error);
@@ -137,7 +134,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
         model: model || 'unknown',
         rounds,
         isOwner,
-        files,
+        files: outboundFiles,
       };
     }
   }
@@ -148,7 +145,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
     model,
     rounds,
     isOwner,
-    files,
+    files: outboundFiles,
   };
 }
 

@@ -145,7 +145,9 @@ function buildWebSystemPrompt() {
   return BASE_SYSTEM_PROMPT.replace(/chat interface/g, 'web chat') + `
 
 CHANNEL CONTEXT:
-You are in a SUPPORT chat. Focus primarily on helping users with NexSideloading, sideloading, certificates, DNS and app installation issues. Prioritise accurate troubleshooting over casual conversation.`;
+You are in a SUPPORT chat. Focus primarily on helping users with NexSideloading, sideloading, certificates, DNS and app installation issues. Prioritise accurate troubleshooting over casual conversation.
+
+IMPORTANT: Do NOT use markdown formatting in your responses. Use plain text only. Do not use bold, italics, code blocks, or any other markdown syntax.`;
 }
 
 export { buildAgentSystemPrompt, buildWebSystemPrompt };

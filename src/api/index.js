@@ -99,6 +99,35 @@ app.use(express.json({ limit: '256kb' }));
 async function streamWithProvider(provider, apiKey, model, messages) {
   const client = createProviderClient(provider, apiKey);
   const maxTokens = provider === 'ally' ? 110000 : 2048;
+
+  // Ally doesn't support streaming, handle separately
+  if (provider === 'ally') {
+    const response = await client.chat.completions.create({
+      model,
+      messages,
+      stream: false,
+      temperature: 0.7,
+      max_tokens: maxTokens,
+    });
+    console.log('[Turbo API] Ally response:', JSON.stringify(response));
+    // Convert non-streaming response to a readable stream
+    const content = response.choices?.[0]?.message?.content || '';
+    if (!content) {
+      console.error('[Turbo API] Ally returned empty content:', JSON.stringify(response));
+    }
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        if (content) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ content })}\n\n`));
+        }
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ done: true })}\n\n`));
+        controller.close();
+      },
+    });
+    return stream;
+  }
+
   const response = await client.chat.completions.create({
     model,
     messages,
@@ -175,8 +204,22 @@ app.post('/chat', async (req, res) => {
 
     // Call with provider fallback
     const { stream, provider } = await streamWithProviders(messages);
+    console.log('[Turbo API] Streaming with provider:', provider);
 
-    // Stream the response
+    // Ally returns a pre-formatted SSE stream, just pipe it directly
+    if (provider === 'ally') {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(decoder.decode(value, { stream: true }));
+      }
+      res.end();
+      return;
+    }
+
+    // For Gemini and OpenRouter, parse the stream and reformat
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -212,11 +255,12 @@ app.post('/chat', async (req, res) => {
       }
     }
 
-    res.write('data: [DONE]\n\n');
+    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
     res.end();
   } catch (error) {
     console.error('Chat error:', error);
     res.write(`data: ${JSON.stringify({ error: error.message })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
     res.end();
   }
 });

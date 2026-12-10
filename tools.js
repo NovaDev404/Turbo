@@ -1799,10 +1799,41 @@ async function executeTool(name, args = {}, context) {
         }
 
         if (action === 'read') {
-          const downloaded = await downloadDiscordAttachment(context, args, { sandboxRoot: attachmentSandboxRoot });
-          if (downloaded.error) return downloaded;
-          const { buffer, ...meta } = downloaded;
           const maxChars = Math.min(Math.max(Number(args.max_chars) || 20000, 100), 100000);
+          let buffer;
+          let meta;
+
+          // First try to find the file in the sandbox
+          const sandboxPath = args.path || args.filename || args.name;
+          if (sandboxPath) {
+            try {
+              const filePath = await resolveSandboxPath(sandboxPath, attachmentSandboxRoot);
+              const stat = await fs.stat(filePath);
+              if (stat.isFile()) {
+                buffer = await fs.readFile(filePath);
+                meta = {
+                  ok: true,
+                  name: path.basename(filePath),
+                  path: path.relative(attachmentSandboxRoot, filePath),
+                  bytes: stat.size,
+                  content_type: null,
+                  kind: 'sandbox_file',
+                };
+              }
+            } catch {
+              // File not found in sandbox, continue to Discord attachment download
+            }
+          }
+
+          // If not found in sandbox, try Discord attachment download
+          if (!buffer) {
+            const downloaded = await downloadDiscordAttachment(context, args, { sandboxRoot: attachmentSandboxRoot });
+            if (downloaded.error) return downloaded;
+            buffer = downloaded.buffer;
+            meta = downloaded;
+            delete meta.buffer;
+          }
+
           const extension = path.extname(meta.path || meta.name || '').toLowerCase();
           const contentType = meta.content_type || '';
 

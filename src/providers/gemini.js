@@ -104,8 +104,7 @@ function toGeminiInput(messages) {
       const toolName = callNames.get(message.tool_call_id);
       if (toolName) {
         input.push({
-          type: 'function_output',
-          id: message.tool_call_id,
+          type: 'function_result',
           name: toolName,
           output: messageText(message.content),
         });
