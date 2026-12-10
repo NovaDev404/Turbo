@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -126,4 +126,98 @@ test('agent status distinguishes successful data results from failures', () => {
   assert.equal(toolResultFailed({ ok: true, path: 'attachments/file.txt' }), false);
   assert.equal(toolResultFailed({ error: 'Missing permission' }), true);
   assert.equal(toolResultFailed({ ok: false, error: 'Not found' }), true);
+});
+
+
+import {
+  fetchChannelMessages,
+  userCanReadChannelHistory,
+} from '../tools.js';
+
+test('Discord message history paginates without repeating or skipping messages', async () => {
+  const allMessages = Array.from({ length: 150 }, (_, index) => {
+    const id = String(1000 - index);
+    return {
+      id,
+      author: { id: 'author-1' },
+      createdTimestamp: 150 - index,
+    };
+  });
+  const requests = [];
+
+  const channel = {
+    messages: {
+      async fetch(options) {
+        requests.push(options);
+        const start = options.before
+          ? allMessages.findIndex(message => message.id === options.before) + 1
+          : 0;
+        const page = allMessages.slice(start, start + options.limit);
+        return new Map(page.map(message => [message.id, message]));
+      },
+    },
+  };
+
+  const results = await fetchChannelMessages(channel, { limit: 125 });
+
+  assert.equal(results.length, 125);
+  assert.equal(new Set(results.map(message => message.id)).size, 125);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].limit, 100);
+  assert.equal(requests[1].limit, 25);
+  assert.equal(results[0].id, '1000');
+  assert.equal(results.at(-1).id, '876');
+});
+
+test('Discord history permission checks resolve the requester in the target guild', async () => {
+  let fetchedUserId = null;
+  const targetGuild = {
+    id: 'target-guild',
+    members: {
+      cache: new Map(),
+      async fetch(userId) {
+        fetchedUserId = userId;
+        return { id: userId, guild: targetGuild };
+      },
+    },
+  };
+  const message = {
+    channelId: 'source-channel',
+    author: { id: 'requester-1' },
+    member: { id: 'requester-1', guild: { id: 'source-guild' } },
+  };
+  const channel = {
+    id: 'target-channel',
+    guild: targetGuild,
+    permissionsFor(member) {
+      assert.equal(member.id, 'requester-1');
+      assert.equal(member.guild.id, 'target-guild');
+      return { has: () => true };
+    },
+  };
+
+  assert.equal(await userCanReadChannelHistory(channel, message), true);
+  assert.equal(fetchedUserId, 'requester-1');
+});
+
+test('Discord DM history is limited to the participating user and DM channel', async () => {
+  const channel = {
+    id: 'dm-1',
+    isDMBased: () => true,
+    recipient: { id: 'requester-1' },
+  };
+  const message = {
+    channelId: 'dm-1',
+    author: { id: 'requester-1' },
+  };
+
+  assert.equal(await userCanReadChannelHistory(channel, message), true);
+  assert.equal(await userCanReadChannelHistory(channel, {
+    ...message,
+    author: { id: 'someone-else' },
+  }), false);
+  assert.equal(await userCanReadChannelHistory(channel, {
+    ...message,
+    channelId: 'another-dm',
+  }), false);
 });
