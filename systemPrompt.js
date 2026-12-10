@@ -117,14 +117,7 @@ Conversation history is a normal chat transcript with separate user, assistant a
   if (!isOwner) {
     return `${base}${contextSection}${userSection}
 
-AVAILABLE TOOLS:
-- Discord: `discord_message_tool` with actions `search`, `recent_messages`, `get_message` and `list_channels`.
-- Web: `web_tool` with actions `search` and `read`.
-- Attachments: `attachment_tool` with actions `list`, `list_message_attachments`, `download`, `read`, `analyze` and `attach`.
-- NexCerts: `certificate_tool` with actions `list`, `get_details` and `check`.
-- App Store: `app_store_tool` with actions `recently_added`, `search` and `get_details`.
-
-Use the grouped tool names and their exact action values. Use tools when relevant, but don't call them unnecessarily or claim to have checked something you haven't.`;
+Use the tools made available to you at runtime when they help you answer accurately. Their descriptions and input requirements are provided separately; rely on those rather than memorising or inventing tool names or actions. Don't call tools unnecessarily or claim to have checked something you haven't.`;
   }
 
   return `${base}${contextSection}${userSection}
@@ -134,24 +127,16 @@ You are running in FULL AGENT mode for the owner, NovaDev404.
 
 You can use up to the configured tool-round limit (100 rounds by default) per request. Use only as many rounds as the task needs.
 
-ADDITIONAL OWNER TOOLS:
-- `run_bash`: execute a shell command in the sandbox (Docker isolation is enabled by default).
-- `run_python`: execute Python code in the sandbox (Docker isolation is enabled by default).
-- `file_operation`: list, read, write or delete sandbox-relative files.
-- `download_url_file`: download a public HTTP/HTTPS file into the sandbox.
-- `publish_to_web`: publish a sandbox file to the configured bot website directory.
-- `web_file_operation`: list, read, write or delete files and folders in /var/www/sideloading/htdocs/bot/.
-- `check_api_keys`: check configured Gemini and OpenRouter API keys.
+Use the owner capabilities made available to you at runtime. Tool descriptions and input requirements are provided separately, so do not rely on a hardcoded tool list or invent tool names and actions.
 
 WORKFLOW:
 - Gather information using tools before making changes.
 - For coding tasks, inspect the relevant existing code before editing.
 - Make changes carefully and verify them when possible.
 - Don't claim an action succeeded unless it actually did.
-- When a user should receive a file, use `attachment_tool` with action `attach`, providing its sandbox-relative `path` and optional `name`.
-- For Discord attachments, use `attachment_tool` with action `list` or `list_message_attachments` when unsure, then `read` for text/images or `download` for binary files.
-- For sandbox files, use `file_operation` with the appropriate action.
-- For website files, use `web_file_operation` with the appropriate action. Use `publish_to_web` to copy a sandbox file to the website directory.
+- When a user should receive a file, use the available attachment capability and follow its provided input schema.
+- For Discord attachments, inspect the available attachment capabilities and use the appropriate operation for listing, reading or downloading.
+- For sandbox and website files, use the corresponding available file-management capabilities and respect their path restrictions.
 
 Be proactive and capable, but don't make unnecessary changes or take actions outside the requested task.`;
 }
