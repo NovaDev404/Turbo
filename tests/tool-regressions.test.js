@@ -19,7 +19,10 @@ import {
 } from '../src/agent/index.js';
 
 import {
+  fetchAttachmentBuffer,
   fetchChannelMessages,
+  isDiscordAttachmentUrlExpired,
+  resolveAttachmentCandidates,
   userCanReadChannelHistory,
 } from '../tools.js';
 
@@ -285,6 +288,164 @@ test('OpenRouter vision treats empty model output as a provider failure', async 
     globalThis.fetch = originalFetch;
   }
 });
+test('Discord attachment downloads retry transient CDN connection failures', async () => {
+  const originalFetch = globalThis.fetch;
+  let attempts = 0;
+
+  globalThis.fetch = async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      throw new TypeError('fetch failed', { cause });
+    }
+    return new Response(Buffer.from('image-bytes'), {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    });
+  };
+
+  try {
+    const result = await fetchAttachmentBuffer({
+      attachment: { id: 'attachment-1', name: 'IMG_5400.png', url: 'https://1.1.1.1/attachment.png' },
+      summary: { id: 'attachment-1', name: 'IMG_5400.png', url: 'https://1.1.1.1/attachment.png' },
+      message: null,
+    });
+
+    assert.equal(result.buffer.toString(), 'image-bytes');
+    assert.equal(result.contentType, 'image/png');
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Discord attachment errors include the underlying network cause', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const cause = Object.assign(new Error('connection reset by peer'), { code: 'ECONNRESET' });
+    throw new TypeError('fetch failed', { cause });
+  };
+
+  try {
+    await assert.rejects(
+      fetchAttachmentBuffer({
+        attachment: { id: 'attachment-2', name: 'IMG_5400.png', url: 'https://1.1.1.1/attachment.png' },
+        summary: { id: 'attachment-2', name: 'IMG_5400.png', url: 'https://1.1.1.1/attachment.png' },
+        message: null,
+      }),
+      error => {
+        assert.match(error.message, /ECONNRESET/);
+        assert.match(error.message, /connection reset by peer/);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Discord attachment downloader refreshes expired signed CDN URLs from the source message', async () => {
+  const originalFetch = globalThis.fetch;
+  const expiredAt = Math.floor(Date.now() / 1000) - 60;
+  const expiredUrl = 'https://cdn.discordapp.com/attachments/1/2/IMG_5400.png?ex='
+    + expiredAt.toString(16) + '&is=1&hm=old';
+  const refreshedUrl = 'https://1.1.1.1/fresh-attachment.png';
+  let fetchedUrl = null;
+  const oldAttachment = {
+    id: 'attachment-3',
+    name: 'IMG_5400.png',
+    url: expiredUrl,
+    proxyURL: expiredUrl,
+    size: 11,
+    contentType: 'image/png',
+  };
+  const freshAttachment = { ...oldAttachment, url: refreshedUrl, proxyURL: refreshedUrl };
+  const channel = {
+    id: 'channel-1',
+    isDMBased: () => true,
+    recipient: { id: 'user-1' },
+    messages: {
+      async fetch(messageId) {
+        assert.equal(messageId, 'message-1');
+        return {
+          id: 'message-1',
+          channelId: 'channel-1',
+          attachments: new Map([[freshAttachment.id, freshAttachment]]),
+        };
+      },
+    },
+  };
+  const context = {
+    message: { id: 'message-1', channelId: 'channel-1', author: { id: 'user-1' } },
+    client: {
+      channels: {
+        async fetch(channelId) {
+          assert.equal(channelId, 'channel-1');
+          return channel;
+        },
+      },
+    },
+  };
+
+  globalThis.fetch = async url => {
+    fetchedUrl = String(url);
+    return new Response(Buffer.from('fresh-image'), {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    });
+  };
+
+  try {
+    assert.equal(isDiscordAttachmentUrlExpired(expiredUrl), true);
+    const result = await fetchAttachmentBuffer({
+      attachment: oldAttachment,
+      summary: {
+        id: oldAttachment.id,
+        name: oldAttachment.name,
+        url: expiredUrl,
+        proxy_url: null,
+        message_id: 'message-1',
+        channel_id: 'channel-1',
+      },
+      message: {
+        id: 'message-1',
+        channelId: 'channel-1',
+        attachments: new Map([[oldAttachment.id, oldAttachment]]),
+      },
+    }, { context });
+
+    assert.equal(result.buffer.toString(), 'fresh-image');
+    assert.equal(fetchedUrl, refreshedUrl);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Discord attachment message lookup reports deleted messages clearly', async () => {
+  const channel = {
+    id: 'channel-2',
+    isDMBased: () => true,
+    recipient: { id: 'user-2' },
+    messages: {
+      async fetch() {
+        const error = new Error('Unknown Message');
+        error.code = 10008;
+        error.status = 404;
+        throw error;
+      },
+    },
+  };
+  const context = {
+    message: { id: 'current-message', channelId: 'channel-2', author: { id: 'user-2' } },
+    client: { channels: { async fetch() { return channel; } } },
+  };
+
+  await assert.rejects(
+    resolveAttachmentCandidates(context, { message_id: 'deleted-message' }),
+    /10008: Unknown Message.*deleted/,
+  );
+});
+
 test('Gemini Interactions tool steps retain signatures and opaque fields', () => {
   const functionCall = {
     type: 'function_call',
