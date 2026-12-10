@@ -49,12 +49,11 @@ function toGeminiTools(tools) {
 }
 
 function cloneGeminiStep(step) {
-  if (!step || typeof step !== 'object') return null;
-  if (!['thought', 'function_call', 'model_output'].includes(step.type)) return null;
+  if (!step || typeof step !== 'object' || typeof step.type !== 'string') return null;
 
-  // Stateless Interactions API requests must replay the original model steps.
-  // Clone the complete step instead of rebuilding a partial object that can
-  // silently drop signatures or other provider metadata.
+  // Stateless Interactions API requests must replay every original step.
+  // Keep unknown/future step types too: tool retrieval steps can also carry
+  // signatures required to validate later tool calls and results.
   try {
     return JSON.parse(JSON.stringify(step));
   } catch {
@@ -153,11 +152,18 @@ function toGeminiInput(messages) {
     if (message.role === 'tool') {
       const toolName = callNames.get(message.tool_call_id);
       if (toolName) {
+        const serializedResult = messageText(message.content);
+        let result = serializedResult;
+        try {
+          result = JSON.parse(serializedResult);
+        } catch {
+          // Plain-text tool responses are valid results too.
+        }
         input.push({
           type: 'function_result',
           name: toolName,
           call_id: message.tool_call_id,
-          result: [{ type: 'text', text: messageText(message.content) }],
+          result,
         });
       }
       continue;
@@ -186,7 +192,7 @@ async function sleep(ms) {
 function geminiStepsFromInteraction(interaction) {
   let callIndex = 0;
   return (Array.isArray(interaction?.steps) ? interaction.steps : [])
-    .filter(step => step && ['thought', 'function_call', 'model_output'].includes(step.type))
+    .filter(step => step && typeof step === 'object' && typeof step.type === 'string')
     .map(step => {
       if (step.type !== 'function_call') return step;
       const id = step.id || `call_${step.name || 'tool'}_${callIndex}`;
