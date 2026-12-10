@@ -1381,6 +1381,94 @@ async function downloadDiscordAttachment(context, args = {}, options = {}) {
   };
 }
 
+async function analyzeDiscordMessageImages(context, {
+  prompt = '',
+  maxImages = 3,
+  vision = withVisionKey,
+} = {}) {
+  const messages = await getContextMessages(context);
+  const imageLimit = Math.min(5, Math.max(1, Number.parseInt(maxImages, 10) || 3));
+  let candidates = [];
+
+  // Only analyse images from the newest message in the reply chain that has
+  // an image. This handles both direct uploads and replies to an image message
+  // without repeatedly analysing every older attachment in the conversation.
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const messageCandidates = collectAttachmentCandidates([messages[index]]).filter(candidate => {
+      const filename = attachmentName(candidate.attachment) || candidate.summary?.name || '';
+      const contentType = attachmentContentType(candidate.attachment) || candidate.summary?.content_type || '';
+      return isImageAttachment(contentType, path.extname(filename).toLowerCase(), filename);
+    });
+
+    if (messageCandidates.length) {
+      candidates = messageCandidates.slice(0, imageLimit);
+      break;
+    }
+  }
+
+  const analyses = [];
+  for (const candidate of candidates) {
+    const filename = attachmentName(candidate.attachment) || candidate.summary?.name || 'image attachment';
+    const baseResult = {
+      attachment_id: candidate.summary?.id || null,
+      message_id: candidate.summary?.message_id || null,
+      name: filename,
+      kind: 'image',
+    };
+
+    try {
+      const downloaded = await fetchAttachmentBuffer(candidate, { context });
+      const buffer = downloaded?.buffer;
+      if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+        throw new Error('Discord returned an empty image attachment');
+      }
+      if (buffer.length > MAX_IMAGE_BYTES) {
+        throw new Error(`Image is too large to analyse (${buffer.length} bytes; limit ${MAX_IMAGE_BYTES} bytes)`);
+      }
+
+      const contentType = downloaded.contentType
+        || attachmentContentType(candidate.attachment)
+        || candidate.summary?.content_type
+        || null;
+      const mimeType = normalizeImageMime(contentType, filename);
+      const userRequest = String(prompt || '').trim();
+      const visionPrompt = [
+        'Analyse the attached image and describe the actual visible content. Do not claim that no image was provided.',
+        userRequest ? `The user asked: ${userRequest}` : 'Describe the image and read any clearly visible text.',
+        `Attachment filename: ${filename}`,
+      ].join('\n\n');
+
+      const visionResult = await vision({
+        prompt: visionPrompt,
+        mimeType,
+        base64Data: buffer.toString('base64'),
+      });
+      const description = typeof visionResult === 'string'
+        ? visionResult.trim()
+        : String(visionResult?.description || '').trim();
+
+      if (!description) {
+        throw new Error('The vision provider returned an empty image description');
+      }
+
+      analyses.push({
+        ...baseResult,
+        bytes: buffer.length,
+        content_type: mimeType,
+        provider: typeof visionResult === 'object' ? visionResult.provider || null : null,
+        description,
+      });
+    } catch (error) {
+      analyses.push({
+        ...baseResult,
+        error: error?.message || String(error),
+      });
+    }
+  }
+
+  return analyses;
+}
+
 function isTextContentType(contentType) {
   const type = String(contentType || '').toLowerCase();
   if (!type || type === 'application/octet-stream') return false;
@@ -1469,7 +1557,7 @@ const allUserTools = [
   ),
   toolDef(
     'attachment_tool',
-    'Discord attachment operations: list context attachments, list one message attachments, download, read, or analyze an image.',
+    'Discord attachment operations: list, download, read, or analyse attachments. Incoming Discord images are automatically sent to a vision provider and their visual descriptions are added to the chat context. action=download only saves a file; use action=read or action=analyze for a saved or older image.',
     {
       action: { type: 'string', enum: ['list', 'list_message_attachments', 'download', 'read', 'analyze', 'attach'] },
       attachment_id: { type: 'string' },
@@ -2375,6 +2463,7 @@ async function executeTool(name, args = {}, context) {
 
 export {
   downloadDiscordAttachment,
+  analyzeDiscordMessageImages,
   fetchAttachmentBuffer,
   isDiscordAttachmentUrlExpired,
   isDiscordCdnHostname,
