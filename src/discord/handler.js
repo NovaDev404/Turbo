@@ -113,7 +113,7 @@ async function handleChatMessage(message, client) {
     }
   } catch (error) {
     clearInterval(typingInterval);
-    console.error('AI chat error:', error.message);
+    console.error('AI chat error:', error);
     debugLog(`AI chat error: ${error.message}`);
     await message.reply('Sorry, something went wrong. Please try again.');
   }
