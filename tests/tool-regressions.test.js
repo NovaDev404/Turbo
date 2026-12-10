@@ -27,6 +27,20 @@ test('Gemini Interactions tool steps retain signatures and opaque fields', () =>
     provider_metadata: { marker: 'preserve-me' },
   };
 
+  const retrievalCall = {
+    type: 'tool_search_call',
+    id: 'retrieval-1',
+    name: 'search_tools',
+    signature: 'retrieval-call-signature',
+    provider_metadata: { marker: 'retrieval-call' },
+  };
+  const retrievalResult = {
+    type: 'tool_search_result',
+    call_id: 'retrieval-1',
+    signature: 'retrieval-result-signature',
+    provider_metadata: { marker: 'retrieval-result' },
+  };
+
   const interaction = interactionToChatCompletion({
     id: 'interaction-1',
     steps: [
@@ -35,6 +49,8 @@ test('Gemini Interactions tool steps retain signatures and opaque fields', () =>
         signature: 'thought-signature',
         provider_metadata: { marker: 'thought-metadata' },
       },
+      retrievalCall,
+      retrievalResult,
       functionCall,
     ],
   });
@@ -57,9 +73,12 @@ test('Gemini Interactions tool steps retain signatures and opaque fields', () =>
 
   assert.equal(replayedThought.signature, 'thought-signature');
   assert.deepEqual(replayedThought.provider_metadata, { marker: 'thought-metadata' });
+  assert.deepEqual(input.find(step => step.type === 'tool_search_call'), retrievalCall);
+  assert.deepEqual(input.find(step => step.type === 'tool_search_result'), retrievalResult);
   assert.deepEqual(replayedCall, functionCall);
   assert.equal(functionResult.call_id, functionCall.id);
   assert.equal(functionResult.name, functionCall.name);
+  assert.equal(functionResult.result, 'ok');
 });
 
 test('Gemini accepts Chat Completions Google signature metadata', () => {
@@ -81,7 +100,7 @@ test('Gemini accepts Chat Completions Google signature metadata', () => {
         },
       ],
     },
-    { role: 'tool', tool_call_id: 'call-2', content: 'sandbox' },
+    { role: 'tool', tool_call_id: 'call-2', content: '{"ok":true}' },
   ]);
 
   const functionCall = input.find(step => step.type === 'function_call');
@@ -91,6 +110,7 @@ test('Gemini accepts Chat Completions Google signature metadata', () => {
   assert.deepEqual(functionCall.arguments, { command: 'pwd' });
   assert.equal(functionResult.call_id, 'call-2');
   assert.equal(functionResult.name, 'run_bash');
+  assert.deepEqual(functionResult.result, { ok: true });
 });
 
 test('Gemini creates a matching ID when the interaction omits one', () => {
