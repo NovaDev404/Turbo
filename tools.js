@@ -478,6 +478,45 @@ async function checkOpenRouterApiKey(apiKey, model) {
   }
 }
 
+async function checkAllyApiKey(apiKey, model) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('https://ally.nabzclan.vip/api/collective/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: model || 'ally-2-fast',
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      signal: controller.signal,
+    });
+
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: body?.error?.message || `Ally request failed (${response.status})`,
+      };
+    }
+
+    return { ok: true, status: response.status };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      error: error?.name === 'AbortError' ? 'Ally request timed out' : (error.message || String(error)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchJsonApi(url, options = {}) {
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs || 30000;
@@ -1977,7 +2016,7 @@ async function executeTool(name, args = {}, context) {
 
       case 'check_api_keys': {
         const config = readConfig();
-        const providers = ['gemini', 'openrouter'];
+        const providers = ['ally', 'gemini', 'openrouter'];
         const checks = [];
 
         for (const provider of providers) {
@@ -1985,9 +2024,14 @@ async function executeTool(name, args = {}, context) {
           const keys = keysForProvider(config, provider);
           for (let index = 0; index < keys.length; index += 1) {
             const key = keys[index];
-            const outcome = provider === 'gemini'
-              ? await checkGeminiApiKey(key, model)
-              : await checkOpenRouterApiKey(key, model);
+            let outcome;
+            if (provider === 'ally') {
+              outcome = await checkAllyApiKey(key, model);
+            } else if (provider === 'gemini') {
+              outcome = await checkGeminiApiKey(key, model);
+            } else {
+              outcome = await checkOpenRouterApiKey(key, model);
+            }
             checks.push({
               provider,
               model,

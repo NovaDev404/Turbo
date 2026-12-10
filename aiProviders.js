@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PREFERENCES_PATH = process.env.TURBO_PREFERENCES_PATH
   || path.join(__dirname, 'preferences.json');
-const PROVIDER_ORDER = ['gemini', 'openrouter'];
+const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
 
 function normalizeKeys(keys) {
   if (!Array.isArray(keys)) return [];
@@ -25,9 +25,11 @@ function readConfig() {
   const models = config.models && typeof config.models === 'object' ? config.models : {};
 
   return {
+    ally: normalizeKeys(config.ally),
     gemini: normalizeKeys(config.gemini),
     openrouter: normalizeKeys(config.openrouter),
     models: {
+      ally: typeof models.ally === 'string' ? models.ally.trim() : '',
       gemini: typeof models.gemini === 'string' ? models.gemini.trim() : '',
       openrouter: typeof models.openrouter === 'string' ? models.openrouter.trim() : '',
     },
@@ -36,7 +38,7 @@ function readConfig() {
 
 function keysForProvider(config, provider) {
   const keys = [...(config[provider] || [])];
-  const envName = provider === 'gemini' ? 'GEMINI_API_KEY' : 'OPENROUTER_API_KEY';
+  const envName = provider === 'gemini' ? 'GEMINI_API_KEY' : provider === 'openrouter' ? 'OPENROUTER_API_KEY' : 'ALLY_API_KEY';
   const envKey = typeof process.env[envName] === 'string' ? process.env[envName].trim() : '';
   if (envKey && !keys.includes(envKey)) keys.unshift(envKey);
   return keys;
@@ -44,6 +46,9 @@ function keysForProvider(config, provider) {
 
 function modelForProvider(provider) {
   const config = readConfig();
+  if (provider === 'ally') {
+    return config.models.ally || process.env.ALLY_MODEL || 'ally-ag';
+  }
   if (provider === 'gemini') {
     return config.models.gemini || process.env.GEMINI_MODEL || 'gemini-flash-lite-latest';
   }
@@ -58,6 +63,7 @@ function moveKeyToBottom(keys, key) {
 
 function saveConfig(config) {
   const existing = JSON.parse(fs.readFileSync(PREFERENCES_PATH, 'utf8'));
+  existing.ally = config.ally;
   existing.gemini = config.gemini;
   existing.openrouter = config.openrouter;
   fs.writeFileSync(PREFERENCES_PATH, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
@@ -354,6 +360,47 @@ function openaiMessages(messages) {
   });
 }
 
+function createAllyClient(apiKey) {
+  return {
+    chat: {
+      completions: {
+        create: async body => {
+          const response = await fetch('https://ally.nabzclan.vip/api/collective/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              ...body,
+              model: 'ally-2-fast',
+              messages: openaiMessages(body.messages),
+            }),
+          });
+
+          const responseBody = await response.text();
+          let parsed;
+          try {
+            parsed = responseBody ? JSON.parse(responseBody) : {};
+          } catch {
+            parsed = { message: responseBody };
+          }
+
+          if (!response.ok) {
+            const error = new Error(parsed.error?.message || `Ally request failed (${response.status})`);
+            error.status = response.status;
+            error.statusCode = response.status;
+            error.error = parsed.error || parsed;
+            throw error;
+          }
+
+          return parsed;
+        },
+      },
+    },
+  };
+}
+
 function createOpenRouterClient(apiKey) {
   return {
     chat: {
@@ -396,15 +443,19 @@ function createOpenRouterClient(apiKey) {
 }
 
 function createProviderClient(provider, key) {
-  return provider === 'gemini' ? createGeminiClient(key) : createOpenRouterClient(key);
+  if (provider === 'ally') return createAllyClient(key);
+  if (provider === 'gemini') return createGeminiClient(key);
+  return createOpenRouterClient(key);
 }
 
 function providerLabel(provider) {
-  return provider === 'gemini' ? 'Gemini' : 'OpenRouter';
+  if (provider === 'ally') return 'Ally';
+  if (provider === 'gemini') return 'Gemini';
+  return 'OpenRouter';
 }
 
 async function withAIKey(operation) {
-  let lastError = new Error('No usable Gemini or OpenRouter keys in preferences.json');
+  let lastError = new Error('No usable Ally, Gemini, or OpenRouter keys in preferences.json');
 
   for (const provider of PROVIDER_ORDER) {
     const currentConfig = readConfig();

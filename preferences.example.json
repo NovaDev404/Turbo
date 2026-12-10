@@ -5,8 +5,12 @@
   "openrouter": [
     "your_openrouter_api_key_here"
   ],
+  "ally": [
+    "your_ally_api_key_here"
+  ],
   "models": {
     "gemini": "gemini-flash-lite-latest",
-    "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free"
+    "openrouter": "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "ally": "ally-2"
   }
 }
