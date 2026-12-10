@@ -4,6 +4,9 @@ import { createGeminiClient, withGeminiKey, retryDelayMs, analyzeImageWithGemini
 import { createOpenRouterClient, withOpenRouterKey, analyzeImageWithOpenRouter } from './openrouter.js';
 
 const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
+// Ally's public Chat Completions docs do not explicitly guarantee image input.
+// Prefer providers with documented base64 vision support; retain Ally last as a fallback.
+const VISION_PROVIDER_ORDER = ['openrouter', 'gemini', 'ally'];
 const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
 
 function createProviderClient(provider, key) {
@@ -109,69 +112,99 @@ async function withGeminiKeyRetry(operation) {
   throw lastError;
 }
 
-async function withVisionKey({ prompt, mimeType, base64Data }) {
-  let lastError = new Error('No Ally, Gemini, or OpenRouter keys available');
-  const config = readConfig();
+function normalizeVisionDescription(result, provider = 'vision') {
+  const description = typeof result === 'string'
+    ? result.trim()
+    : String(result?.description || '').trim();
 
-  // Ally uses the OpenAI-compatible multimodal Chat Completions format.
-  // Keep Gemini and OpenRouter as fallbacks for keys/models without vision access.
-  const allyKeys = keysForProvider(config, 'ally');
-  for (const key of allyKeys) {
-    try {
-      const result = await analyzeImageWithAlly({
-        apiKey: key,
-        model: modelForProvider('ally'),
-        prompt,
-        mimeType,
-        base64Data,
-      });
-      return { description: result, provider: 'ally' };
-    } catch (error) {
-      lastError = error;
-      console.error('[Turbo] Ally vision key failed:', getErrorDetails(error));
+  if (!description) {
+    const error = new Error(provider + ' vision returned an empty description');
+    error.status = 502;
+    error.code = 'VISION_EMPTY_RESPONSE';
+    throw error;
+  }
+
+  const missingImagePatterns = [
+    /\b(?:i|we)\s+(?:do not|don't|cannot|can't|can not)\s+(?:seem to\s+)?see\s+(?:an?\s+)?image\b/i,
+    /\bno image\s+(?:was\s+)?(?:attached|provided|received|included|available)\b/i,
+    /\bimage\s+(?:did not|didn't|has not|hasn't)\s+(?:come through|arrived|been attached|been provided)\b/i,
+    /\b(?:there is|there's)\s+no image\s+(?:attached|provided|included)\b/i,
+    /\b(?:i|we)\s+(?:have not|haven't)\s+received\s+(?:an?\s+)?image\b/i,
+  ];
+
+  if (missingImagePatterns.some(pattern => pattern.test(description))) {
+    const error = new Error(
+      provider + ' returned a no-image acknowledgement even though Turbo supplied image bytes; trying the next vision provider.',
+    );
+    error.status = 502;
+    error.statusCode = 502;
+    error.code = 'VISION_INPUT_NOT_RECEIVED';
+    throw error;
+  }
+
+  return description;
+}
+
+async function runVisionFallback({ prompt, mimeType, base64Data, providers = [] }) {
+  let lastError = new Error('No Ally, Gemini, or OpenRouter vision keys are available');
+  let attempted = false;
+
+  for (const providerConfig of providers) {
+    const { provider, keys = [], model, analyze } = providerConfig;
+    if (typeof analyze !== 'function' || !Array.isArray(keys)) continue;
+
+    for (let index = 0; index < keys.length; index += 1) {
+      attempted = true;
+      try {
+        const result = await analyze({
+          apiKey: keys[index],
+          model,
+          prompt,
+          mimeType,
+          base64Data,
+        });
+        return {
+          description: normalizeVisionDescription(result, provider),
+          provider,
+        };
+      } catch (error) {
+        lastError = error;
+        console.error(
+          '[Turbo] ' + provider + ' vision key ' + (index + 1) + '/' + keys.length + ' failed:',
+          getErrorDetails(error),
+        );
+      }
     }
   }
 
-  const geminiKeys = keysForProvider(config, 'gemini');
-  for (const key of geminiKeys) {
-    try {
-      const result = await analyzeImageWithGemini({
-        apiKey: key,
-        model: modelForProvider('gemini'),
-        prompt,
-        mimeType,
-        base64Data,
-      });
-      return { description: result, provider: 'gemini' };
-    } catch (error) {
-      lastError = error;
-      console.error('[Turbo] Gemini vision key failed:', getErrorDetails(error));
-    }
+  if (!attempted) {
+    throw new Error('No Ally, Gemini, or OpenRouter API keys are configured for image analysis');
   }
-
-  const openrouterKeys = keysForProvider(config, 'openrouter');
-  for (const key of openrouterKeys) {
-    try {
-      const result = await analyzeImageWithOpenRouter({
-        apiKey: key,
-        model: modelForProvider('openrouter'),
-        prompt,
-        mimeType,
-        base64Data,
-      });
-      return { description: result, provider: 'openrouter' };
-    } catch (error) {
-      lastError = error;
-      console.error('[Turbo] OpenRouter vision key failed:', getErrorDetails(error));
-    }
-  }
-
   throw lastError;
+}
+
+async function withVisionKey({ prompt, mimeType, base64Data }) {
+  const config = readConfig();
+  const providerFunctions = {
+    openrouter: analyzeImageWithOpenRouter,
+    gemini: analyzeImageWithGemini,
+    ally: analyzeImageWithAlly,
+  };
+
+  const providers = VISION_PROVIDER_ORDER.map(provider => ({
+    provider,
+    keys: keysForProvider(config, provider),
+    model: modelForProvider(provider),
+    analyze: providerFunctions[provider],
+  }));
+
+  return runVisionFallback({ prompt, mimeType, base64Data, providers });
 }
 
 export {
   PROVIDER_ORDER,
   PROVIDER_TIMEOUT_MS,
+  VISION_PROVIDER_ORDER,
   createProviderClient,
   providerLabel,
   withAIKey,
@@ -181,6 +214,8 @@ export {
   withOpenRouterKey,
   withGeminiKeyRetry,
   withVisionKey,
+  runVisionFallback,
+  normalizeVisionDescription,
   readConfig,
   keysForProvider,
   modelForProvider,
