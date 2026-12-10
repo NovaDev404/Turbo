@@ -51,21 +51,46 @@ function toGeminiTools(tools) {
 function cloneGeminiStep(step) {
   if (!step || typeof step !== 'object') return null;
   if (!['thought', 'function_call', 'model_output'].includes(step.type)) return null;
-  const cloned = { type: step.type };
-  if (typeof step.id === 'string' && step.id) cloned.id = step.id;
-  if (typeof step.signature === 'string' && step.signature) cloned.signature = step.signature;
-  if (typeof step.name === 'string' && step.name) cloned.name = step.name;
-  if (step.arguments && typeof step.arguments === 'object') cloned.arguments = step.arguments;
-  if (step.content !== undefined) {
-    cloned.content = Array.isArray(step.content)
-      ? step.content
-      : geminiTextContent(messageText(step.content));
+
+  // Stateless Interactions API requests must replay the original model steps.
+  // Clone the complete step instead of rebuilding a partial object that can
+  // silently drop signatures or other provider metadata.
+  try {
+    return JSON.parse(JSON.stringify(step));
+  } catch {
+    return null;
   }
-  // For function_call, ensure id is set for call_id matching
-  if (step.type === 'function_call' && !cloned.id && step.name) {
-    cloned.id = `call_${step.name}_${Date.now()}`;
+}
+
+function parseFunctionArguments(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value !== 'string' || !value.trim()) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
   }
-  return cloned;
+}
+
+function getThoughtSignature(value) {
+  if (!value || typeof value !== 'object') return null;
+
+  const direct = value.signature
+    || value.thought_signature
+    || value.thoughtSignature
+    || value.extra_content?.google?.thought_signature;
+
+  if (typeof direct === 'string' && direct) return direct;
+
+  if (Array.isArray(value.content)) {
+    for (const part of value.content) {
+      const signature = part?.thought_signature || part?.thoughtSignature;
+      if (typeof signature === 'string' && signature) return signature;
+    }
+  }
+
+  return null;
 }
 
 function toGeminiInput(messages) {
@@ -99,18 +124,23 @@ function toGeminiInput(messages) {
         continue;
       }
 
-      // Handle OpenAI-style tool_calls format
+      // Handle OpenAI-style tool_calls format, including Google's
+      // Chat Completions thought-signature extension.
       if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
-        for (const toolCall of message.tool_calls) {
-          const callId = toolCall.id || `call_${toolCall.function?.name}_${Date.now()}`;
-          const fn = toolCall.function || {};
-          input.push({
+        for (let index = 0; index < message.tool_calls.length; index += 1) {
+          const toolCall = message.tool_calls[index];
+          const fn = toolCall?.function || {};
+          const callId = toolCall?.id || `call_${fn.name || 'tool'}_${index}`;
+          const functionCall = {
             type: 'function_call',
             id: callId,
             name: fn.name,
-            arguments: fn.arguments ? JSON.parse(fn.arguments) : {},
-          });
-          callNames.set(callId, fn.name);
+            arguments: parseFunctionArguments(fn.arguments),
+          };
+          const signature = getThoughtSignature(toolCall);
+          if (signature) functionCall.signature = signature;
+          input.push(functionCall);
+          if (fn.name) callNames.set(callId, fn.name);
         }
         continue;
       }
@@ -154,9 +184,15 @@ async function sleep(ms) {
 }
 
 function geminiStepsFromInteraction(interaction) {
-  return (Array.isArray(interaction?.steps) ? interaction.steps : []).filter(step =>
-    step && ['thought', 'function_call', 'model_output'].includes(step.type)
-  );
+  let callIndex = 0;
+  return (Array.isArray(interaction?.steps) ? interaction.steps : [])
+    .filter(step => step && ['thought', 'function_call', 'model_output'].includes(step.type))
+    .map(step => {
+      if (step.type !== 'function_call') return step;
+      const id = step.id || `call_${step.name || 'tool'}_${callIndex}`;
+      callIndex += 1;
+      return step.id ? step : { ...step, id };
+    });
 }
 
 function interactionToChatCompletion(interaction) {
@@ -170,16 +206,23 @@ function interactionToChatCompletion(interaction) {
       if (text) texts.push(text);
     }
     if (step.type === 'function_call' && step.name) {
-      const callId = step.id || `call_${step.name}_${toolCalls.length}`;
-      toolCalls.push({
-        id: callId,
+      const call = {
+        id: step.id || `call_${step.name}_${toolCalls.length}`,
         type: 'function',
-        signature: step.signature,
         function: {
           name: step.name,
           arguments: JSON.stringify(step.arguments || {}),
         },
-      });
+      };
+      const signature = getThoughtSignature(step);
+      if (signature) {
+        call.extra_content = {
+          google: {
+            thought_signature: signature,
+          },
+        };
+      }
+      toolCalls.push(call);
     }
   }
 
@@ -317,4 +360,6 @@ export {
   analyzeImageWithGemini,
   withGeminiKey,
   retryDelayMs,
+  toGeminiInput,
+  interactionToChatCompletion,
 };
