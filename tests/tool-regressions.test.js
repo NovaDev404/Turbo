@@ -10,6 +10,7 @@ import {
   normalizeToolName,
   parseToolArguments,
   toolResultFailed,
+  toolFailureReason,
 } from '../src/agent/index.js';
 
 import {
@@ -151,6 +152,32 @@ test('agent status distinguishes successful data results from failures', () => {
   assert.equal(toolResultFailed({ ok: true, path: 'attachments/file.txt' }), false);
   assert.equal(toolResultFailed({ error: 'Missing permission' }), true);
   assert.equal(toolResultFailed({ ok: false, error: 'Not found' }), true);
+});
+
+test('failed shell tools show exit code and stderr instead of a generic status', () => {
+  const result = {
+    ok: false,
+    code: 128,
+    stdout: '',
+    stderr: 'fatal: not a git repository (or any of the parent directories): .git',
+  };
+
+  assert.equal(toolResultFailed(result), true);
+  assert.equal(
+    toolFailureReason(result),
+    'Process exited with code 128: fatal: not a git repository (or any of the parent directories): .git',
+  );
+});
+
+test('failed tools fall back to their explicit error message', () => {
+  assert.equal(
+    toolFailureReason({ ok: false, error: 'Docker is unavailable', code: null }),
+    'Docker is unavailable',
+  );
+  assert.equal(
+    toolFailureReason(null),
+    'Tool returned no result',
+  );
 });
 
 
