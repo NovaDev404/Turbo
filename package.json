@@ -1,0 +1,30 @@
+{
+  "name": "turbo",
+  "version": "1.0.0",
+  "description": "Discord chat agent bot",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "api": "node api.js",
+    "pm2:start": "pm2 start index.js --name turbo",
+    "pm2:stop": "pm2 stop turbo",
+    "pm2:restart": "pm2 restart turbo",
+    "pm2:logs": "pm2 logs turbo",
+    "pm2:delete": "pm2 delete turbo",
+    "pm2:start-api": "pm2 start api.js --name turbo-api",
+    "pm2:stop-api": "pm2 stop turbo-api",
+    "pm2:restart-api": "pm2 restart turbo-api",
+    "pm2:logs-api": "pm2 logs turbo-api",
+    "pm2:delete-api": "pm2 delete turbo-api"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "discord.js": "^14.14.1",
+    "dotenv": "^16.3.1",
+    "express": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

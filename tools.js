@@ -1,0 +1,1603 @@
+import { spawn } from 'child_process';
+import fs from 'fs/promises';
+import fssync from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { AttachmentBuilder } from 'discord.js';
+import {
+  analyzeImageWithGemini,
+  analyzeImageWithOpenRouter,
+  withGeminiKey,
+  withOpenRouterKey,
+  readConfig,
+  modelForProvider,
+  keysForProvider,
+} from './aiProviders.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = __dirname;
+const SANDBOX_ROOT = path.join(ROOT, 'sandbox');
+const SCRIPTS_ROOT = path.join(ROOT, 'scripts');
+const WEB_ROOT = '/var/www/sideloading/htdocs/bot';
+
+const OWNER_USER_ID = process.env.OWNER_USER_ID || '1343335014502498388';
+const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 50 * 1024 * 1024);
+const MAX_IMAGE_BYTES = Number(process.env.MAX_IMAGE_BYTES || 20 * 1024 * 1024);
+const MAX_CONTEXT_MESSAGES = 30;
+
+const DOCKER_IMAGE = process.env.DOCKER_IMAGE || 'python:3';
+const DOCKER_MEMORY_LIMIT = process.env.DOCKER_MEMORY_LIMIT || '512m';
+const DOCKER_CPU_LIMIT = process.env.DOCKER_CPU_LIMIT || '1.0';
+const ENABLE_DOCKER_ISOLATION = process.env.ENABLE_DOCKER_ISOLATION !== 'false';
+
+const TEXT_FILE_EXTENSIONS = new Set([
+  '.txt', '.md', '.markdown', '.json', '.jsonl', '.csv', '.tsv', '.xml',
+  '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.log', '.env',
+  '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.rb', '.go',
+  '.rs', '.java', '.c', '.h', '.cpp', '.hpp', '.cs', '.php', '.sh',
+  '.bash', '.zsh', '.sql', '.html', '.htm', '.css', '.scss', '.less',
+  '.gitignore', '.dockerignore', '.editorconfig',
+]);
+
+const IMAGE_FILE_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.avif', '.heic', '.heif',
+]);
+
+function ensureDirs() {
+  if (!fssync.existsSync(SANDBOX_ROOT)) fssync.mkdirSync(SANDBOX_ROOT, { recursive: true });
+}
+
+ensureDirs();
+
+function truncate(value, max = 12000) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
+}
+
+function maskApiKey(key) {
+  const value = String(key || '').trim();
+  if (!value) return '';
+  if (value.length <= 8) return `${value.slice(0, 2)}***${value.slice(-1)}`;
+  return `${value.slice(0, 4)}***${value.slice(-4)}`;
+}
+
+async function checkGeminiApiKey(apiKey, model) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{
+          role: 'user',
+          parts: [{ text: 'ping' }],
+        }],
+      }),
+      signal: controller.signal,
+    });
+
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: body?.error?.message || `Gemini request failed (${response.status})`,
+      };
+    }
+
+    return { ok: true, status: response.status };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      error: error?.name === 'AbortError' ? 'Gemini request timed out' : (error.message || String(error)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkOpenRouterApiKey(apiKey, model) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      signal: controller.signal,
+    });
+
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: body?.error?.message || `OpenRouter request failed (${response.status})`,
+      };
+    }
+
+    return { ok: true, status: response.status };
+  } catch (error) {
+    return {
+      ok: false,
+      status: null,
+      error: error?.name === 'AbortError' ? 'OpenRouter request timed out' : (error.message || String(error)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJsonApi(url, options = {}) {
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs || 30000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers: {
+        'User-Agent': 'TurboBot/1.0',
+        Accept: 'application/json',
+        ...(options.headers || {}),
+      },
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let body;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    if (!response.ok) {
+      return {
+        error: typeof body === 'object' && body
+          ? body.error || body.message || `API request failed (${response.status})`
+          : `API request failed (${response.status})`,
+        status: response.status,
+        detail: typeof body === 'string' ? body : body,
+      };
+    }
+    return body;
+  } catch (error) {
+    if (error?.name === 'AbortError') return { error: `API request timed out after ${timeoutMs}ms`, url };
+    return { error: error.message || String(error), url };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function runProcess(command, args, { cwd, input, timeoutMs = 30000, env } = {}) {
+  return new Promise(resolve => {
+    const child = spawn(command, args, {
+      cwd,
+      env: env || process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      resolve({
+        ok: false,
+        code: null,
+        stdout: truncate(stdout, 8000),
+        stderr: truncate(`${stderr}\n[timeout after ${timeoutMs}ms]`, 4000),
+        error: `Timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString();
+    });
+    child.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        code: null,
+        stdout: truncate(stdout, 8000),
+        stderr: truncate(stderr, 4000),
+        error: error.message,
+      });
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: code === 0,
+        code,
+        stdout: truncate(stdout, 12000),
+        stderr: truncate(stderr, 4000),
+      });
+    });
+
+    if (input != null) {
+      child.stdin.write(typeof input === 'string' ? input : JSON.stringify(input));
+    }
+    child.stdin.end();
+  });
+}
+
+async function resolveSandboxPath(relativePath = '.') {
+  const input = String(relativePath || '.');
+  if (path.isAbsolute(input)) {
+    throw new Error('Absolute paths are not allowed');
+  }
+  const cleaned = input.replace(/^\/+/, '');
+  const resolved = path.resolve(SANDBOX_ROOT, cleaned);
+  const normalized = path.normalize(resolved);
+  const normalizedRoot = path.normalize(SANDBOX_ROOT);
+  if (normalized !== normalizedRoot && !normalized.startsWith(`${normalizedRoot}${path.sep}`)) {
+    throw new Error('Path escapes the sandbox');
+  }
+  const realPath = await fs.realpath(normalized).catch(() => normalized);
+  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
+  if (realPath !== realRoot && !realPath.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error('Path escapes the sandbox (symlink)');
+  }
+  return realPath;
+}
+
+async function resolveWebPath(relativePath = '.') {
+  const input = String(relativePath || '.');
+  if (path.isAbsolute(input)) {
+    throw new Error('Absolute paths are not allowed');
+  }
+  const cleaned = input.replace(/^\/+/, '');
+  const resolved = path.resolve(WEB_ROOT, cleaned);
+  const normalized = path.normalize(resolved);
+  const normalizedRoot = path.normalize(WEB_ROOT);
+  if (normalized !== normalizedRoot && !normalized.startsWith(`${normalizedRoot}${path.sep}`)) {
+    throw new Error('Path escapes the web root');
+  }
+  const realPath = await fs.realpath(normalized).catch(() => normalized);
+  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
+  if (realPath !== realRoot && !realPath.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error('Path escapes the web root (symlink)');
+  }
+  return realPath;
+}
+
+function isWebRootPath(targetPath) {
+  const normalized = path.normalize(targetPath);
+  const normalizedRoot = path.normalize(WEB_ROOT);
+  return normalized === normalizedRoot;
+}
+
+
+async function checkDockerAvailable() {
+  try {
+    const result = await runProcess('docker', ['--version'], { timeoutMs: 5000 });
+    return result.ok;
+  } catch {
+    return false;
+  }
+}
+
+let dockerAvailable = null;
+async function isDockerAvailable() {
+  if (dockerAvailable === null) {
+    dockerAvailable = await checkDockerAvailable();
+  }
+  return dockerAvailable;
+}
+
+async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = null, timeoutMs = 30000, env = {} }) {
+  const containerName = `turbo-sandbox-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const mountSource = cwd;
+  const mountTarget = '/sandbox';
+
+  const hostUid = process.getuid ? process.getuid() : 1000;
+  const hostGid = process.getgid ? process.getgid() : 1000;
+
+  const dockerArgs = [
+    'run',
+    '--rm',
+    '--name', containerName,
+    '--memory', DOCKER_MEMORY_LIMIT,
+    '--cpus', DOCKER_CPU_LIMIT,
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '--user', `${hostUid}:${hostGid}`,
+    '-v', `${mountSource}:${mountTarget}:rw`,
+    '-w', mountTarget,
+    DOCKER_IMAGE,
+    ...command,
+    ...args,
+  ];
+
+  const dockerEnv = {
+    ...process.env,
+    HOME: mountTarget,
+    TMPDIR: '/tmp',
+    ...env,
+  };
+
+  return new Promise((resolve) => {
+    const child = spawn('docker', dockerArgs, {
+      env: dockerEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      resolve({
+        ok: false,
+        code: null,
+        stdout: truncate(stdout, 8000),
+        stderr: truncate(`${stderr}\n[timeout after ${timeoutMs}ms]`, 4000),
+        error: `Timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString();
+    });
+    child.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: false,
+        code: null,
+        stdout: truncate(stdout, 8000),
+        stderr: truncate(stderr, 4000),
+        error: error.message,
+      });
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        ok: code === 0,
+        code,
+        stdout: truncate(stdout, 12000),
+        stderr: truncate(stderr, 4000),
+      });
+    });
+
+    if (input != null) {
+      child.stdin.write(typeof input === 'string' ? input : JSON.stringify(input));
+    }
+    child.stdin.end();
+  });
+}
+
+function sanitizeFilename(name, fallback = 'attachment') {
+  const cleaned = String(name || fallback)
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function attachmentName(attachment) {
+  return attachment?.name || attachment?.filename || attachment?.title || 'attachment';
+}
+
+function attachmentContentType(attachment) {
+  return attachment?.contentType || attachment?.content_type || attachment?.mimeType || null;
+}
+
+function attachmentSize(attachment) {
+  const size = Number(attachment?.size);
+  return Number.isFinite(size) ? size : null;
+}
+
+function formatDiscordAttachment(attachment, discordMessage) {
+  const url = attachment?.url || attachment?.proxyURL || attachment?.proxy_url || null;
+  const proxyUrl = attachment?.proxyURL || attachment?.proxy_url || null;
+  return {
+    id: attachment?.id || null,
+    name: attachmentName(attachment),
+    url,
+    proxy_url: proxyUrl && proxyUrl !== url ? proxyUrl : null,
+    content_type: attachmentContentType(attachment),
+    size: attachmentSize(attachment),
+    width: attachment?.width || null,
+    height: attachment?.height || null,
+    message_id: discordMessage?.id || null,
+    channel_id: discordMessage?.channelId || null,
+    author_id: discordMessage?.author?.id || null,
+    author_name: discordMessage?.author?.username || null,
+    jump_url: discordMessage?.url || null,
+  };
+}
+
+async function getContextMessages(context = {}) {
+  const { client, message, contextMessages } = context;
+  if (Array.isArray(contextMessages) && contextMessages.length) {
+    return contextMessages.filter(Boolean);
+  }
+
+  const chain = [];
+  const seen = new Set();
+  let current = message;
+
+  while (current && chain.length < MAX_CONTEXT_MESSAGES) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
+    chain.push(current);
+
+    const referenceId = current.reference?.messageId;
+    if (!referenceId || !current.channel?.messages?.fetch) break;
+
+    try {
+      current = await current.channel.messages.fetch(referenceId);
+    } catch {
+      break;
+    }
+  }
+
+  return chain.reverse();
+}
+
+function collectAttachmentCandidates(messages) {
+  const candidates = [];
+  for (const discordMessage of messages || []) {
+    const values = discordMessage?.attachments?.values
+      ? [...discordMessage.attachments.values()]
+      : Array.isArray(discordMessage?.attachments)
+        ? discordMessage.attachments
+        : [];
+
+    for (const attachment of values) {
+      if (!attachment) continue;
+      candidates.push({
+        attachment,
+        message: discordMessage,
+        summary: formatDiscordAttachment(attachment, discordMessage),
+      });
+    }
+  }
+  return candidates;
+}
+
+function attachmentMatches(candidate, args = {}) {
+  const { attachment, summary } = candidate;
+
+  if (args.attachment_id && attachment?.id !== args.attachment_id && summary.id !== args.attachment_id) {
+    return false;
+  }
+
+  if (args.filename) {
+    const wanted = String(args.filename).toLowerCase();
+    const names = [attachmentName(attachment), summary.name].filter(Boolean);
+    if (!names.some(name => String(name).toLowerCase() === wanted)) return false;
+  }
+
+  if (args.url) {
+    const wanted = String(args.url);
+    const urls = [
+      attachment?.url,
+      attachment?.proxyURL,
+      attachment?.proxy_url,
+      summary.url,
+      summary.proxy_url,
+    ].filter(Boolean);
+    if (!urls.includes(wanted)) return false;
+  }
+
+  return true;
+}
+
+async function resolveAttachmentCandidates(context, args = {}) {
+  const messages = await getContextMessages(context);
+  let scopedMessages = messages;
+
+  if (args.message_id) {
+    let target = messages.find(msg => msg.id === args.message_id);
+    if (!target) {
+      const channelId = args.channel_id || context.message?.channelId;
+      const channel = await context.client.channels.fetch(channelId);
+      if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
+      target = await channel.messages.fetch(args.message_id);
+    }
+    scopedMessages = [target];
+  } else if (args.channel_id) {
+    const filtered = messages.filter(msg => msg.channelId === args.channel_id);
+    if (filtered.length) scopedMessages = filtered;
+  }
+
+  const candidates = collectAttachmentCandidates(scopedMessages).filter(candidate =>
+    attachmentMatches(candidate, args)
+  );
+
+  if (!candidates.length && args.url) {
+    let fallbackName = `attachment-${Date.now()}`;
+    try {
+      fallbackName = path.basename(new URL(args.url).pathname) || fallbackName;
+    } catch {
+      // Keep the generated fallback name; fetch will report invalid URLs.
+    }
+    const synthetic = {
+      id: null,
+      name: fallbackName,
+      url: args.url,
+      proxyURL: null,
+      proxy_url: null,
+      contentType: null,
+      size: null,
+    };
+    candidates.push({
+      attachment: synthetic,
+      message: null,
+      summary: formatDiscordAttachment(synthetic, null),
+    });
+  }
+
+  return { candidates, messages: scopedMessages };
+}
+
+function attachmentCandidatesError(candidates, messages) {
+  const available = collectAttachmentCandidates(messages).map(candidate => candidate.summary);
+  return {
+    error: candidates.length
+      ? 'Multiple Discord attachments match. Pass attachment_id, filename, message_id, or url to choose one.'
+      : 'No matching Discord attachment found.',
+    candidates: candidates.slice(0, 10).map(candidate => candidate.summary),
+    available_attachments: available.slice(0, 20),
+  };
+}
+
+async function fetchAttachmentBuffer(candidate) {
+  const attachment = candidate.attachment || {};
+  const urls = [...new Set([
+    attachment.url,
+    attachment.proxyURL,
+    attachment.proxy_url,
+    candidate.summary?.url,
+    candidate.summary?.proxy_url,
+  ].filter(Boolean))];
+
+  if (!urls.length) throw new Error('Attachment has no downloadable URL');
+
+  const failures = [];
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'TurboBot/1.0' },
+      });
+      if (!response.ok) {
+        failures.push(`${response.status} ${response.statusText || ''}`.trim());
+        continue;
+      }
+
+      const contentLength = Number(response.headers.get('content-length'));
+      if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`Attachment is too large to download (${contentLength} bytes)`);
+      }
+
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`Attachment is too large to download (${buffer.length} bytes)`);
+      }
+
+      return {
+        buffer,
+        contentType: response.headers.get('content-type') || attachmentContentType(attachment),
+        finalUrl: url,
+      };
+    } catch (error) {
+      failures.push(error.message || String(error));
+    }
+  }
+
+  throw new Error(`Attachment download failed: ${failures.join('; ') || 'unknown error'}`);
+}
+
+async function pathExists(filePath) {
+  try {
+    await fs.stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function uniqueSandboxPath(relativePath) {
+  const resolved = await resolveSandboxPath(relativePath);
+  if (!(await pathExists(resolved))) {
+    return { filePath: resolved, relativePath: path.relative(SANDBOX_ROOT, resolved) };
+  }
+
+  const relative = path.relative(SANDBOX_ROOT, resolved);
+  const extension = path.extname(relative);
+  const withoutExtension = relative.slice(0, relative.length - extension.length);
+
+  for (let index = 1; index <= 1000; index += 1) {
+    const candidateRelative = `${withoutExtension}-${index}${extension}`;
+    const candidatePath = await resolveSandboxPath(candidateRelative);
+    if (!(await pathExists(candidatePath))) {
+      return { filePath: candidatePath, relativePath: candidateRelative };
+    }
+  }
+
+  throw new Error('Could not find a unique sandbox filename');
+}
+
+async function saveBufferToSandbox({ buffer, filename, saveAs, unique = true }) {
+  if (saveAs) {
+    const filePath = await resolveSandboxPath(String(saveAs));
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, buffer);
+    return { filePath, path: path.relative(SANDBOX_ROOT, filePath), bytes: buffer.length };
+  }
+
+  const safeName = sanitizeFilename(filename);
+  const candidate = path.join('attachments', safeName);
+  const target = unique ? await uniqueSandboxPath(candidate) : {
+    filePath: await resolveSandboxPath(candidate),
+    relativePath: candidate,
+  };
+
+  await fs.mkdir(path.dirname(target.filePath), { recursive: true });
+  await fs.writeFile(target.filePath, buffer);
+  return { filePath: target.filePath, path: target.relativePath, bytes: buffer.length };
+}
+
+async function downloadDiscordAttachment(context, args = {}) {
+  const { candidates, messages } = await resolveAttachmentCandidates(context, args);
+  if (!candidates.length) return attachmentCandidatesError(candidates, messages);
+  if (candidates.length > 1) return attachmentCandidatesError(candidates, messages);
+
+  const candidate = candidates[0];
+  const { buffer, contentType } = await fetchAttachmentBuffer(candidate);
+  const filename = candidate.summary?.name || args.filename || `attachment-${Date.now()}`;
+  const saved = await saveBufferToSandbox({
+    buffer,
+    filename,
+    saveAs: args.save_as,
+    unique: !args.save_as,
+  });
+
+  return {
+    ok: true,
+    attachment_id: candidate.summary?.id || null,
+    name: filename,
+    path: saved.path,
+    bytes: saved.bytes,
+    content_type: contentType || candidate.summary?.content_type || null,
+    message_id: candidate.summary?.message_id || null,
+    channel_id: candidate.summary?.channel_id || null,
+    buffer,
+  };
+}
+
+function isTextContentType(contentType) {
+  const type = String(contentType || '').toLowerCase();
+  if (!type || type === 'application/octet-stream') return false;
+  if (type === 'image/svg+xml') return true;
+  if (type.startsWith('text/')) return true;
+  return /(?:json|xml|csv|javascript|x-yaml|yaml|sql|html|css|markdown|x-sh|x-python)/.test(type);
+}
+
+function isProbablyText(buffer, contentType, extension) {
+  const type = String(contentType || '').toLowerCase();
+  if (type.startsWith('image/') && type !== 'image/svg+xml') return false;
+  if (isTextContentType(type)) return true;
+  if (TEXT_FILE_EXTENSIONS.has(extension)) return true;
+  if (/(?:zip|pdf|octet-stream|msword|officedocument|vnd\.|audio\/|video\/)/.test(type)) return false;
+  if (!buffer.length) return true;
+
+  const sample = buffer.subarray(0, Math.min(buffer.length, 8192));
+  if (sample.includes(0)) return false;
+  const text = sample.toString('utf8');
+  const replacements = (text.match(/�/g) || []).length;
+  return replacements / Math.max(1, text.length) < 0.01;
+}
+
+function isImageAttachment(contentType, extension, filename = '') {
+  const type = String(contentType || '').toLowerCase();
+  if (type.startsWith('image/') && type !== 'image/svg+xml') return true;
+  if (IMAGE_FILE_EXTENSIONS.has(extension)) return true;
+  return IMAGE_FILE_EXTENSIONS.has(path.extname(String(filename || '')).toLowerCase());
+}
+
+function normalizeImageMime(contentType, filename = '') {
+  const type = String(contentType || '').toLowerCase();
+  if (type.startsWith('image/') && type !== 'image/svg+xml') return type;
+  const extension = path.extname(String(filename || '')).toLowerCase();
+  if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg';
+  if (extension === '.webp') return 'image/webp';
+  if (extension === '.gif') return 'image/gif';
+  if (extension === '.bmp') return 'image/bmp';
+  if (extension === '.ico') return 'image/x-icon';
+  if (extension === '.avif') return 'image/avif';
+  if (extension === '.heic' || extension === '.heif') return 'image/heic';
+  return 'image/png';
+}
+
+function toolDef(name, description, parameters, required = []) {
+  return {
+    type: 'function',
+    function: {
+      name,
+      description,
+      parameters: {
+        type: 'object',
+        properties: parameters,
+        required,
+      },
+    },
+  };
+}
+
+const allUserTools = [
+  toolDef(
+    'discord_message_tool',
+    'Discord message operations: search recent messages, get recent messages, get one message, or list text channels.',
+    {
+      action: { type: 'string', enum: ['search', 'recent_messages', 'get_message', 'list_channels'] },
+      query: { type: 'string', description: 'Search text or channel-name filter' },
+      channel_id: { type: 'string', description: 'Channel ID; defaults to current channel' },
+      message_id: { type: 'string', description: 'Required for action=get_message' },
+      author_id: { type: 'string', description: 'Optional author ID filter' },
+      limit: { type: 'integer', minimum: 1, maximum: 50 },
+      scan: { type: 'integer', minimum: 50, maximum: 1000 },
+    },
+    ['action']
+  ),
+  toolDef(
+    'web_tool',
+    'Live web operations: search the web or read a URL as text.',
+    {
+      action: { type: 'string', enum: ['search', 'read'] },
+      query: { type: 'string', description: 'Required for action=search' },
+      url: { type: 'string', description: 'Required for action=read' },
+      num_results: { type: 'integer', minimum: 1, maximum: 10 },
+      max_chars: { type: 'integer', minimum: 500, maximum: 50000 },
+    },
+    ['action']
+  ),
+  toolDef(
+    'attachment_tool',
+    'Discord attachment operations: list context attachments, list one message attachments, download, read, or analyze an image.',
+    {
+      action: { type: 'string', enum: ['list', 'list_message_attachments', 'download', 'read', 'analyze', 'attach'] },
+      attachment_id: { type: 'string' },
+      filename: { type: 'string' },
+      url: { type: 'string', description: 'Direct attachment or image URL' },
+      path: { type: 'string', description: 'Sandbox-relative image path for action=analyze' },
+      save_as: { type: 'string' },
+      name: { type: 'string', description: 'Optional filename override for action=attach' },
+      message_id: { type: 'string' },
+      channel_id: { type: 'string' },
+      max_chars: { type: 'integer', minimum: 100, maximum: 100000 },
+      prompt: { type: 'string', description: 'Optional image prompt' },
+    },
+    ['action']
+  ),
+  toolDef(
+    'certificate_tool',
+    'Certificate operations: list NexCerts, inspect one certificate, or check P12/mobileprovision URLs.',
+    {
+      action: { type: 'string', enum: ['list', 'get_details', 'check'] },
+      status: { type: 'string', enum: ['all', 'signed', 'revoked', 'missingP12'] },
+      amount: { type: 'integer', minimum: 1, maximum: 500 },
+      cert_id: { type: 'integer' },
+      missing_p12: { type: 'boolean' },
+      p12_url: { type: 'string' },
+      mobileprovision_url: { type: 'string' },
+      password: { type: 'string' },
+    },
+    ['action']
+  ),
+  toolDef(
+    'app_store_tool',
+    'App Store operations: list recently added apps, search apps, or get an app detail record.',
+    {
+      action: { type: 'string', enum: ['recently_added', 'search', 'get_details'] },
+      query: { type: 'string', description: 'Required for action=search' },
+      id: { type: 'string', description: 'Required for action=detail' },
+      page: { type: 'integer', minimum: 1, maximum: 1000000 },
+      per_page: { type: 'integer', minimum: 1, maximum: 1000 },
+    },
+    ['action']
+  ),
+];
+
+const ownerTools = [
+  toolDef(
+    'run_bash',
+    'Run a bash command inside the Turbo sandbox directory. Use for shell tasks.',
+    {
+      command: { type: 'string', description: 'Bash command to run' },
+      timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000 },
+    },
+    ['command']
+  ),
+  toolDef(
+    'run_python',
+    'Run a Python 3 code snippet inside the Turbo sandbox directory.',
+    {
+      code: { type: 'string', description: 'Python source code' },
+      timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000 },
+    },
+    ['code']
+  ),
+  toolDef(
+    'file_operation',
+    'Perform file operations in the sandbox: list, read, write, or delete files.',
+    {
+      action: { type: 'string', enum: ['list', 'read', 'write', 'delete'] },
+      path: { type: 'string', description: 'Relative path inside the sandbox' },
+      content: { type: 'string', description: 'File content (for write action)' },
+      max_chars: { type: 'integer', minimum: 100, maximum: 100000, description: 'Max characters to read (for read action)' },
+    },
+    ['action', 'path']
+  ),
+  toolDef(
+    'download_url_file',
+    'Download a file/URL into the sandbox.',
+    {
+      url: { type: 'string' },
+      filename: { type: 'string', description: 'Optional sandbox-relative filename' },
+    },
+    ['url']
+  ),
+  toolDef(
+    'publish_to_web',
+    'Copy a file from the sandbox to the web directory (/var/www/sideloading/htdocs/bot/) - Hosted at https://bot.sideloading.net/.',
+    {
+      path: { type: 'string', description: 'Source file path in sandbox' },
+      name: { type: 'string', description: 'Optional filename in web directory (defaults to source filename)' },
+    },
+    ['path']
+  ),
+  toolDef(
+    'web_file_operation',
+    'Perform file operations in the web directory (/var/www/sideloading/htdocs/bot/): list, read, write, delete file, or delete folder.',
+    {
+      action: { type: 'string', enum: ['list', 'read', 'write', 'delete_file', 'delete_folder'] },
+      path: { type: 'string', description: 'Relative path in web directory' },
+      content: { type: 'string', description: 'File content (for write action)' },
+      max_chars: { type: 'integer', minimum: 100, maximum: 100000, description: 'Max characters to read (for read action)' },
+    },
+    ['action', 'path']
+  ),
+  toolDef(
+    'check_api_keys',
+    'Check which AI provider API keys are currently working.',
+    {}
+  ),
+];
+
+function getToolsForUser(userId) {
+  if (String(userId) === String(OWNER_USER_ID)) {
+    return [...allUserTools, ...ownerTools];
+  }
+  return [...allUserTools];
+}
+
+function formatDiscordMessage(message) {
+  return {
+    id: message.id,
+    channel_id: message.channelId,
+    author: {
+      id: message.author?.id,
+      username: message.author?.username,
+      display_name: message.author?.displayName || message.member?.displayName || message.author?.username,
+    },
+    content: message.content,
+    created_at: message.createdAt?.toISOString?.() || null,
+    attachments: [...(message.attachments?.values?.() || [])].map(att => ({
+      id: att.id,
+      name: att.name,
+      url: att.url,
+      content_type: att.contentType,
+      size: att.size,
+    })),
+    jump_url: message.url,
+  };
+}
+
+async function fetchChannelMessages(channel, { limit = 50, authorId = null, scan = null } = {}) {
+  const target = scan || limit;
+  const collected = [];
+  let before;
+
+  while (collected.length < target) {
+    const batchSize = Math.min(100, target - collected.length);
+    const batch = await channel.messages.fetch({ limit: batchSize, ...(before ? { before } : {}) });
+    if (!batch.size) break;
+    for (const msg of batch.values()) {
+      if (authorId && msg.author?.id !== authorId) continue;
+      collected.push(msg);
+      if (collected.length >= target) break;
+    }
+    before = batch.last()?.id;
+    if (!before || batch.size < batchSize) break;
+  }
+
+  return collected;
+}
+
+async function executeTool(name, args = {}, context) {
+  const {
+    client,
+    message,
+    outboundFiles,
+  } = context;
+
+  const ownerToolNames = new Set([
+    'run_bash',
+    'run_python',
+    'file_operation',
+    'download_url_file',
+    'publish_to_web',
+    'web_file_operation',
+    'check_api_keys',
+  ]);
+
+  if (ownerToolNames.has(name) && String(message?.author?.id) !== String(OWNER_USER_ID)) {
+    return { error: `Tool not allowed for this user: ${name}` };
+  }
+
+  try {
+    switch (name) {
+      case 'discord_message_tool': {
+        const action = String(args.action || '');
+
+        if (action === 'search') {
+          const channelId = args.channel_id || message.channelId;
+          const channel = await client.channels.fetch(channelId);
+          if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          const query = String(args.query || '').toLowerCase();
+          if (!query) return { error: 'query is required' };
+          const scan = Math.min(Math.max(Number(args.scan) || 300, 50), 1000);
+          const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
+          const messages = await fetchChannelMessages(channel, { scan, authorId: args.author_id || null });
+          const matches = messages.filter(msg => (msg.content || '').toLowerCase().includes(query))
+            .slice(0, limit).map(formatDiscordMessage);
+          return { query: args.query, scanned: messages.length, count: matches.length, matches };
+        }
+
+        if (action === 'recent_messages') {
+          const channelId = args.channel_id || message.channelId;
+          const channel = await client.channels.fetch(channelId);
+          if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
+          const messages = await fetchChannelMessages(channel, { limit, authorId: args.author_id || null });
+          return { channel_id: channelId, count: messages.length, messages: messages.map(formatDiscordMessage) };
+        }
+
+        if (action === 'get_message') {
+          if (!args.message_id) return { error: 'message_id is required' };
+          const channelId = args.channel_id || message.channelId;
+          const channel = await client.channels.fetch(channelId);
+          if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          const msg = await channel.messages.fetch(args.message_id);
+          return formatDiscordMessage(msg);
+        }
+
+        if (action === 'list_channels') {
+          if (!message.guild) return { error: 'Not in a guild' };
+          const query = String(args.query || '').toLowerCase();
+          const channels = [...message.guild.channels.cache.values()]
+            .filter(ch => ch.isTextBased?.())
+            .filter(ch => !query || ch.name.toLowerCase().includes(query))
+            .slice(0, 50).map(ch => ({ id: ch.id, name: ch.name, type: ch.type }));
+          return { count: channels.length, channels };
+        }
+
+        return { error: `Unknown Discord message action: ${action}` };
+      }
+
+      case 'web_tool': {
+        const action = String(args.action || '');
+
+        if (action === 'search') {
+          const query = String(args.query || '').trim();
+          if (!query) return { error: 'query is required' };
+          const result = await runProcess('python3', [path.join(SCRIPTS_ROOT, 'web_search.py')], {
+            cwd: ROOT,
+            input: { query, num_results: args.num_results || 5 },
+            timeoutMs: 45000,
+          });
+          if (!result.ok && !result.stdout) return { error: result.error || result.stderr || 'web_search failed' };
+          try {
+            return JSON.parse(result.stdout);
+          } catch {
+            return { error: 'Failed to parse web_search output', raw: truncate(result.stdout || result.stderr) };
+          }
+        }
+
+        if (action === 'read') {
+          const url = String(args.url || '').trim();
+          if (!url) return { error: 'url is required' };
+          const result = await runProcess('python3', [path.join(SCRIPTS_ROOT, 'fetch_page.py')], {
+            cwd: ROOT,
+            input: { url, max_chars: args.max_chars || 12000 },
+            timeoutMs: 45000,
+          });
+          try {
+            return JSON.parse(result.stdout || '{}');
+          } catch {
+            return { error: result.error || result.stderr || 'web read failed' };
+          }
+        }
+
+        return { error: `Unknown web action: ${action}` };
+      }
+
+      case 'run_bash': {
+        const timeoutMs = Math.min(Math.max(Number(args.timeout_ms) || 30000, 1000), 120000);
+        const command = String(args.command || '');
+
+        if (ENABLE_DOCKER_ISOLATION && await isDockerAvailable()) {
+          return await runInDocker({
+            command: ['sh', '-lc', command],
+            cwd: SANDBOX_ROOT,
+            timeoutMs,
+            env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' },
+          });
+        }
+
+        const result = await runProcess('bash', ['-lc', command], {
+          cwd: SANDBOX_ROOT,
+          timeoutMs,
+          env: {
+            ...process.env,
+            HOME: SANDBOX_ROOT,
+            TMPDIR: SANDBOX_ROOT,
+          },
+        });
+        return result;
+      }
+
+      case 'run_python': {
+        const timeoutMs = Math.min(Math.max(Number(args.timeout_ms) || 30000, 1000), 120000);
+        const code = String(args.code || '');
+
+        if (ENABLE_DOCKER_ISOLATION && await isDockerAvailable()) {
+          const codeFile = await resolveSandboxPath('.turbo-python-input.py');
+          await fs.writeFile(codeFile, code, 'utf8');
+          const result = await runInDocker({
+            command: ['python3', '-u', '/sandbox/.turbo-python-input.py'],
+            cwd: SANDBOX_ROOT,
+            timeoutMs,
+            env: { PYTHONDONTWRITEBYTECODE: '1', PATH: '/usr/local/bin:/usr/bin:/bin' },
+          });
+          await fs.unlink(codeFile).catch(() => {});
+          return result;
+        }
+
+        const result = await runProcess('python3', ['-'], {
+          cwd: SANDBOX_ROOT,
+          input: code,
+          timeoutMs,
+          env: {
+            ...process.env,
+            HOME: SANDBOX_ROOT,
+            TMPDIR: SANDBOX_ROOT,
+            PYTHONDONTWRITEBYTECODE: '1',
+          },
+        });
+        return result;
+      }
+
+      case 'file_operation': {
+        const action = String(args.action || '').toLowerCase();
+        const filePath = await resolveSandboxPath(args.path || '.');
+
+        switch (action) {
+          case 'list': {
+            const entries = await fs.readdir(filePath, { withFileTypes: true });
+            return {
+              path: args.path || '.',
+              entries: entries.map(entry => ({
+                name: entry.name,
+                type: entry.isDirectory() ? 'directory' : 'file',
+              })),
+            };
+          }
+          case 'read': {
+            const stat = await fs.stat(filePath);
+            if (!stat.isFile()) return { error: 'Not a file' };
+            if (stat.size > MAX_DOWNLOAD_BYTES) {
+              return { error: `File is too large to read (${stat.size} bytes). Use run_bash or run_python to process it.` };
+            }
+            const maxChars = Math.min(Math.max(Number(args.max_chars) || 20000, 100), 100000);
+            const content = await fs.readFile(filePath, 'utf8');
+            return {
+              path: args.path,
+              bytes: stat.size,
+              truncated: content.length > maxChars,
+              content: content.slice(0, maxChars),
+            };
+          }
+          case 'write': {
+            await fs.mkdir(path.dirname(filePath), { recursive: true });
+            await fs.writeFile(filePath, String(args.content ?? ''), 'utf8');
+            return { ok: true, path: args.path, bytes: Buffer.byteLength(String(args.content ?? ''), 'utf8') };
+          }
+          case 'delete': {
+            const stat = await fs.stat(filePath);
+            if (stat.isDirectory()) {
+              await fs.rm(filePath, { recursive: true, force: true });
+            } else {
+              await fs.unlink(filePath);
+            }
+            return { ok: true, path: args.path };
+          }
+          default:
+            return { error: `Unknown action: ${action}. Use: list, read, write, or delete` };
+        }
+      }
+
+      case 'download_url_file': {
+        const response = await fetch(args.url, {
+          headers: { 'User-Agent': 'TurboBot/1.0' },
+        });
+        if (!response.ok) return { error: `Download failed (${response.status})` };
+        const contentLength = Number(response.headers.get('content-length'));
+        if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
+          return { error: `Download is too large (${contentLength} bytes)` };
+        }
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length > MAX_DOWNLOAD_BYTES) {
+          return { error: `Download is too large (${buffer.length} bytes)` };
+        }
+        let fallbackName = `download-${Date.now()}`;
+        try {
+          fallbackName = path.basename(new URL(args.url).pathname) || fallbackName;
+        } catch {
+          return { error: 'Invalid URL' };
+        }
+        const filename = sanitizeFilename(args.filename || fallbackName);
+        const filePath = await resolveSandboxPath(filename);
+        await fs.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.writeFile(filePath, buffer);
+        return { ok: true, path: filename, bytes: buffer.length, content_type: response.headers.get('content-type') };
+      }
+
+      case 'publish_to_web': {
+        const sourceArg = String(args.path || '').trim();
+        if (!sourceArg) return { error: 'path is required' };
+
+        const sourcePath = await resolveSandboxPath(sourceArg);
+        const sourceStat = await fs.stat(sourcePath);
+        if (!sourceStat.isFile()) return { error: 'Source is not a file' };
+
+        const targetArg = args.name == null || String(args.name).trim() === ''
+          ? path.basename(sourcePath)
+          : String(args.name).trim();
+        const targetPath = await resolveWebPath(targetArg);
+
+        await fs.mkdir(path.dirname(targetPath), { recursive: true });
+        await fs.copyFile(sourcePath, targetPath);
+
+        return {
+          ok: true,
+          name: path.relative(WEB_ROOT, targetPath),
+          source: path.relative(SANDBOX_ROOT, sourcePath),
+          bytes: sourceStat.size,
+          url: `https://bot.sideloading.net/${path.relative(WEB_ROOT, targetPath).split(path.sep).join('/')}`,
+        };
+      }
+
+      case 'web_file_operation': {
+        const action = String(args.action || '').toLowerCase();
+        const targetArg = String(args.path || '.');
+        const targetPath = await resolveWebPath(targetArg);
+
+        switch (action) {
+          case 'list': {
+            const stat = await fs.stat(targetPath);
+            if (!stat.isDirectory()) return { error: 'Not a directory' };
+            const entries = await fs.readdir(targetPath, { withFileTypes: true });
+            return {
+              path: targetArg,
+              entries: entries.map(entry => ({
+                name: entry.name,
+                type: entry.isDirectory() ? 'directory' : 'file',
+              })),
+            };
+          }
+          case 'read': {
+            const stat = await fs.stat(targetPath);
+            if (!stat.isFile()) return { error: 'Not a file' };
+            if (stat.size > MAX_DOWNLOAD_BYTES) {
+              return { error: `File is too large to read (${stat.size} bytes).` };
+            }
+            const maxChars = Math.min(Math.max(Number(args.max_chars) || 20000, 100), 100000);
+            const content = await fs.readFile(targetPath, 'utf8');
+            return {
+              path: targetArg,
+              bytes: stat.size,
+              truncated: content.length > maxChars,
+              content: content.slice(0, maxChars),
+            };
+          }
+          case 'write': {
+            await fs.mkdir(path.dirname(targetPath), { recursive: true });
+            const content = String(args.content ?? '');
+            await fs.writeFile(targetPath, content, 'utf8');
+            return {
+              ok: true,
+              path: targetArg,
+              bytes: Buffer.byteLength(content, 'utf8'),
+            };
+          }
+          case 'delete_file': {
+            const stat = await fs.stat(targetPath);
+            if (!stat.isFile()) return { error: 'Not a file' };
+            await fs.unlink(targetPath);
+            return { ok: true, path: targetArg };
+          }
+          case 'delete_folder': {
+            const stat = await fs.stat(targetPath);
+            if (!stat.isDirectory()) return { error: 'Not a directory' };
+            if (isWebRootPath(targetPath)) {
+              return { error: 'Refusing to delete the web root directory' };
+            }
+            await fs.rm(targetPath, { recursive: true, force: true });
+            return { ok: true, path: targetArg };
+          }
+          default:
+            return { error: `Unknown action: ${action}. Use: list, read, write, delete_file, or delete_folder` };
+        }
+      }
+
+      case 'attachment_tool': {
+        const action = String(args.action || '');
+
+        if (action === 'list') {
+          const messages = await getContextMessages(context);
+          const attachments = collectAttachmentCandidates(messages).map(candidate => candidate.summary);
+          return { count: attachments.length, attachments: attachments.slice(-100) };
+        }
+
+        if (action === 'list_message_attachments') {
+          let target = message;
+          if (args.message_id) {
+            const channelId = args.channel_id || message.channelId;
+            const channel = await client.channels.fetch(channelId);
+            if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+            target = await channel.messages.fetch(args.message_id);
+          }
+          return {
+            message_id: target.id,
+            channel_id: target.channelId,
+            attachments: [...(target.attachments?.values?.() || [])].map(attachment =>
+              formatDiscordAttachment(attachment, target)
+            ),
+          };
+        }
+
+        if (action === 'download') {
+          const result = await downloadDiscordAttachment(context, args);
+          if (result.error) return result;
+          const { buffer, ...publicResult } = result;
+          return publicResult;
+        }
+
+        if (action === 'read') {
+          const downloaded = await downloadDiscordAttachment(context, args);
+          if (downloaded.error) return downloaded;
+          const { buffer, ...meta } = downloaded;
+          const maxChars = Math.min(Math.max(Number(args.max_chars) || 20000, 100), 100000);
+          const extension = path.extname(meta.path || meta.name || '').toLowerCase();
+          const contentType = meta.content_type || '';
+
+          if (isImageAttachment(contentType, extension, meta.name)) {
+            if (buffer.length > MAX_IMAGE_BYTES) return { ...meta, kind: 'image', error: 'Image is too large to analyze' };
+            const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
+            try {
+              const description = await withGeminiKey(async (apiKey, model) => analyzeImageWithGemini({
+                apiKey, model, prompt, mimeType: normalizeImageMime(contentType, meta.name), base64Data: buffer.toString('base64'),
+              }));
+              return { ...meta, kind: 'image', description, provider: 'gemini' };
+            } catch (geminiError) {
+              try {
+                const description = await withOpenRouterKey(async (apiKey, model) => analyzeImageWithOpenRouter({
+                  apiKey, model, prompt, mimeType: normalizeImageMime(contentType, meta.name), base64Data: buffer.toString('base64'),
+                }));
+                return { ...meta, kind: 'image', description, provider: 'openrouter' };
+              } catch (openrouterError) {
+                return { ...meta, kind: 'image', error: `Gemini: ${geminiError.message} | OpenRouter: ${openrouterError.message}` };
+              }
+            }
+          }
+
+          if (isProbablyText(buffer, contentType, extension)) {
+            const content = buffer.toString('utf8');
+            return { ...meta, kind: 'text', truncated: content.length > maxChars, content: content.slice(0, maxChars) };
+          }
+
+          return { ...meta, kind: 'binary', note: 'Binary attachment saved to the sandbox.' };
+        }
+
+        if (action === 'analyze') {
+          let buffer;
+          let mimeType = 'image/png';
+          let savedPath = null;
+          let attachmentId = null;
+          let sourceName = args.path || args.url || '';
+
+          if (args.path) {
+            const filePath = await resolveSandboxPath(args.path);
+            const stat = await fs.stat(filePath);
+            if (!stat.isFile()) return { error: 'Not a file' };
+            if (stat.size > MAX_IMAGE_BYTES) return { error: 'Image is too large to analyze' };
+            buffer = await fs.readFile(filePath);
+            mimeType = normalizeImageMime(null, args.path);
+          } else if (args.attachment_id || args.filename || args.message_id) {
+            const downloaded = await downloadDiscordAttachment(context, args);
+            if (downloaded.error) return downloaded;
+            buffer = downloaded.buffer;
+            mimeType = normalizeImageMime(downloaded.content_type, downloaded.name);
+            savedPath = downloaded.path;
+            attachmentId = downloaded.attachment_id;
+            sourceName = downloaded.name;
+          } else if (args.url) {
+            const response = await fetch(args.url, { headers: { 'User-Agent': 'TurboBot/1.0' } });
+            if (!response.ok) return { error: `Image download failed (${response.status})` };
+            const contentLength = Number(response.headers.get('content-length'));
+            if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) return { error: 'Image is too large to analyze' };
+            buffer = Buffer.from(await response.arrayBuffer());
+            mimeType = normalizeImageMime(response.headers.get('content-type'), args.url);
+          } else {
+            return { error: 'Provide path, url, attachment_id, filename, or message_id' };
+          }
+
+          if (buffer.length > MAX_IMAGE_BYTES) {
+            return { path: savedPath, attachment_id: attachmentId, error: 'Image is too large to analyze' };
+          }
+
+          const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
+          try {
+            const description = await withGeminiKey(async (apiKey, model) => analyzeImageWithGemini({
+              apiKey, model, prompt, mimeType, base64Data: buffer.toString('base64'),
+            }));
+            return { description, source: sourceName, provider: 'gemini', ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
+          } catch (geminiError) {
+            try {
+              const description = await withOpenRouterKey(async (apiKey, model) => analyzeImageWithOpenRouter({
+                apiKey, model, prompt, mimeType, base64Data: buffer.toString('base64'),
+              }));
+              return { description, source: sourceName, provider: 'openrouter', ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
+            } catch (openrouterError) {
+              return { error: `Gemini: ${geminiError.message} | OpenRouter: ${openrouterError.message}`, ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
+            }
+          }
+        }
+
+        if (action === 'attach') {
+          const fileArg = String(args.path || '').trim();
+          if (!fileArg) return { error: 'path is required' };
+          const filePath = await resolveSandboxPath(fileArg);
+          const stat = await fs.stat(filePath);
+          if (!stat.isFile()) return { error: 'Not a file' };
+
+          const attachmentNameOverride = args.name == null ? '' : String(args.name).trim();
+          const attachmentNameValue = attachmentNameOverride || path.basename(filePath);
+          const attachmentName = sanitizeFilename(attachmentNameValue, path.basename(filePath));
+
+          if (!Array.isArray(outboundFiles)) {
+            return { error: 'Attachment queue is unavailable in this context' };
+          }
+
+          outboundFiles.push(new AttachmentBuilder(filePath, { name: attachmentName }));
+          return {
+            ok: true,
+            queued: attachmentName,
+            path: path.relative(SANDBOX_ROOT, filePath),
+            bytes: stat.size,
+          };
+        }
+
+        return { error: `Unknown attachment action: ${action}` };
+      }
+
+      case 'certificate_tool': {
+        const action = String(args.action || '').trim();
+        if (action === 'list') {
+          const status = String(args.status || 'all');
+          const amount = args.amount == null ? null : Math.min(Math.max(Number(args.amount) || 1, 1), 500);
+          const encodedStatus = encodeURIComponent(status);
+          const url = amount
+            ? `https://api.sideloading.net/api/certificates/list/${encodedStatus}/${amount}`
+            : `https://api.sideloading.net/api/certificates/list/${encodedStatus}`;
+          const result = await fetchJsonApi(url, { timeoutMs: 30000 });
+          if (result?.error) return result;
+          return { status, count: Array.isArray(result) ? result.length : null, certificates: result };
+        }
+
+        if (action === 'get_details' || action === 'check') {
+          let p12Url = args.p12_url ? String(args.p12_url).trim() : '';
+          let mobileprovisionUrl = args.mobileprovision_url ? String(args.mobileprovision_url).trim() : '';
+          let password = args.password == null ? '' : String(args.password).trim();
+
+          if (action === 'get_details' && args.cert_id != null) {
+            const certId = Number(args.cert_id);
+            if (!Number.isInteger(certId) || certId < 1) return { error: 'cert_id must be a positive integer' };
+            if (args.missing_p12) {
+              mobileprovisionUrl = `https://api.sideloading.net/api/certificates/download/missingP12/${certId}/cert.mobileprovision`;
+            } else {
+              p12Url = `https://api.sideloading.net/api/certificates/download/${certId}/cert.p12`;
+              mobileprovisionUrl = `https://api.sideloading.net/api/certificates/download/${certId}/cert.mobileprovision`;
+              if (!password) {
+                const passwordResult = await fetchJsonApi(
+                  `https://api.sideloading.net/api/certificates/download/${certId}/password`,
+                  { timeoutMs: 30000 }
+                );
+                if (passwordResult?.error) return passwordResult;
+                password = String(passwordResult == null ? '' : passwordResult).trim();
+              }
+            }
+          }
+
+          if (!p12Url && !mobileprovisionUrl) {
+            return { error: 'Provide cert_id, p12_url, or mobileprovision_url' };
+          }
+          if (p12Url && !password) {
+            return { error: 'password is required when checking a P12 file' };
+          }
+
+          const form = new FormData();
+          if (p12Url) {
+            form.append('p12_url', p12Url);
+            form.append('password', password);
+          }
+          if (mobileprovisionUrl) form.append('mobileprovision_url', mobileprovisionUrl);
+
+          const result = await fetchJsonApi('https://api.sideloading.net/api/certchecker/checkCert', {
+            method: 'POST',
+            body: form,
+            timeoutMs: 60000,
+          });
+          if (result?.error) return result;
+          return { ok: true, ...(action === 'get_details' ? { certificate: result } : {}) };
+        }
+
+        return { error: `Unknown certificate action: ${action}` };
+      }
+
+      case 'app_store_tool': {
+        const action = String(args.action || '').trim();
+        const page = Math.min(Math.max(Number(args.page) || 1, 1), 1000000);
+        const perPage = Math.min(Math.max(Number(args.per_page) || 50, 1), 1000);
+
+        if (action === 'recently_added') {
+          const params = new URLSearchParams({ page: String(page), perPage: String(perPage) });
+          const result = await fetchJsonApi(`https://store.sideloading.net/api/apps?${params}`, { timeoutMs: 30000 });
+          if (result?.error) return result;
+          return result;
+        }
+
+        if (action === 'search') {
+          const query = String(args.query || '').trim();
+          if (!query) return { error: 'query is required' };
+          const params = new URLSearchParams({ page: String(page), perPage: String(perPage), search: query });
+          const result = await fetchJsonApi(`https://store.sideloading.net/api/apps?${params}`, { timeoutMs: 30000 });
+          if (result?.error) return result;
+          return result;
+        }
+
+        if (action === 'get_details') {
+          const id = String(args.id || '').trim();
+          if (!id) return { error: 'id is required' };
+          const params = new URLSearchParams({ id });
+          const result = await fetchJsonApi(`https://store.sideloading.net/api/detail?${params}`, { timeoutMs: 30000 });
+          if (result?.error) return result;
+          return result;
+        }
+
+        return { error: `Unknown App Store action: ${action}` };
+      }
+
+      case 'check_api_keys': {
+        const config = readConfig();
+        const providers = ['gemini', 'openrouter'];
+        const checks = [];
+
+        for (const provider of providers) {
+          const model = modelForProvider(provider);
+          const keys = keysForProvider(config, provider);
+          for (let index = 0; index < keys.length; index += 1) {
+            const key = keys[index];
+            const outcome = provider === 'gemini'
+              ? await checkGeminiApiKey(key, model)
+              : await checkOpenRouterApiKey(key, model);
+            checks.push({
+              provider,
+              model,
+              index: index + 1,
+              key: maskApiKey(key),
+              ...outcome,
+            });
+          }
+        }
+
+        const byProvider = providers.map(provider => {
+          const providerChecks = checks.filter(check => check.provider === provider);
+          const working = providerChecks.filter(check => check.ok);
+          return {
+            provider,
+            model: modelForProvider(provider),
+            total_keys: providerChecks.length,
+            working_keys: working.length,
+            has_working_key: working.length > 0,
+            first_working_key: working[0]?.key || null,
+          };
+        });
+
+        return {
+          ok: byProvider.some(item => item.has_working_key),
+          providers: byProvider,
+          checks,
+        };
+      }
+
+      default:
+        return { error: `Unknown tool: ${name}` };
+    }
+  } catch (error) {
+    return { error: error.message || String(error) };
+  }
+}
+
+export {
+  downloadDiscordAttachment,
+  fetchAttachmentBuffer,
+  getContextMessages,
+  resolveAttachmentCandidates,
+  runProcess,
+  executeTool,
+  fetchJsonApi,
+  isDockerAvailable,
+  runInDocker,
+  saveBufferToSandbox,
+  toolDef,
+  allUserTools,
+  ownerTools,
+  getToolsForUser,
+  formatDiscordMessage,
+  WEB_ROOT,
+  SANDBOX_ROOT,
+  ROOT,
+  MAX_DOWNLOAD_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_CONTEXT_MESSAGES,
+  DOCKER_IMAGE,
+  DOCKER_MEMORY_LIMIT,
+  DOCKER_CPU_LIMIT,
+  ENABLE_DOCKER_ISOLATION,
+  TEXT_FILE_EXTENSIONS,
+  IMAGE_FILE_EXTENSIONS,
+  OWNER_USER_ID,
+};
