@@ -6,6 +6,7 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
+import { Agent as UndiciAgent } from 'undici';
 import {
   analyzeImageWithGemini,
   analyzeImageWithOpenRouter,
@@ -40,6 +41,7 @@ const DOCKER_CPU_LIMIT = process.env.DOCKER_CPU_LIMIT || '1.0';
 const DOCKER_PIDS_LIMIT = Number(process.env.DOCKER_PIDS_LIMIT || 128);
 const DOCKER_TMPFS_SIZE = process.env.DOCKER_TMPFS_SIZE || '64m';
 const ENABLE_DOCKER_ISOLATION = process.env.ENABLE_DOCKER_ISOLATION !== 'false';
+const ALLOW_HOST_EXECUTION = process.env.ALLOW_HOST_EXECUTION === 'true';
 
 const TEXT_FILE_EXTENSIONS = new Set([
   '.txt', '.md', '.markdown', '.json', '.jsonl', '.csv', '.tsv', '.xml',
@@ -158,7 +160,11 @@ async function validateOutboundUrl(inputUrl) {
     if (isPrivateOrLocalIp(parsed.hostname)) {
       throw new Error('Blocked private/local IP address');
     }
-    return parsed;
+    return {
+      url: parsed,
+      selectedAddress: parsed.hostname,
+      selectedFamily: net.isIP(parsed.hostname),
+    };
   }
 
   let addresses = [];
@@ -173,7 +179,28 @@ async function validateOutboundUrl(inputUrl) {
   if (addresses.some(record => isPrivateOrLocalIp(record.address))) {
     throw new Error('Resolved to blocked private/local IP address');
   }
-  return parsed;
+  const selected = addresses.find(record => record.family === 4) || addresses[0];
+  return {
+    url: parsed,
+    selectedAddress: selected.address,
+    selectedFamily: selected.family,
+  };
+}
+
+function createPinnedDispatcher(hostname, selectedAddress, selectedFamily) {
+  const expectedHostname = String(hostname || '').toLowerCase();
+  return new UndiciAgent({
+    connect: {
+      lookup: (lookupHostname, _options, callback) => {
+        const lowered = String(lookupHostname || '').toLowerCase();
+        if (lowered !== expectedHostname) {
+          callback(new Error(`Unexpected DNS lookup hostname: ${lookupHostname}`));
+          return;
+        }
+        callback(null, selectedAddress, selectedFamily);
+      },
+    },
+  });
 }
 
 async function fetchUrlToBuffer(inputUrl, {
@@ -187,8 +214,13 @@ async function fetchUrlToBuffer(inputUrl, {
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const dispatcher = createPinnedDispatcher(
+      current.url.hostname,
+      current.selectedAddress,
+      current.selectedFamily,
+    );
     try {
-      const response = await fetch(current.toString(), {
+      const response = await fetch(current.url.toString(), {
         method: 'GET',
         redirect: 'manual',
         headers: {
@@ -196,13 +228,14 @@ async function fetchUrlToBuffer(inputUrl, {
           ...headers,
         },
         signal: controller.signal,
+        dispatcher,
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get('location');
         if (!location) throw new Error(`Redirect (${response.status}) missing Location header`);
         if (redirectCount >= maxRedirects) throw new Error('Too many redirects');
-        current = await validateOutboundUrl(new URL(location, current).toString());
+        current = await validateOutboundUrl(new URL(location, current.url).toString());
         continue;
       }
 
@@ -245,10 +278,44 @@ async function fetchUrlToBuffer(inputUrl, {
       throw error;
     } finally {
       clearTimeout(timer);
+      await dispatcher.close().catch(() => {});
     }
   }
 
   throw new Error('Too many redirects');
+}
+
+function decodeBufferToText(buffer, contentType = '') {
+  const type = String(contentType || '').toLowerCase();
+  const charsetMatch = type.match(/charset\s*=\s*([^;]+)/i);
+  const charset = charsetMatch?.[1]?.trim()?.toLowerCase();
+  if (charset && ['utf-8', 'utf8', 'us-ascii'].includes(charset)) {
+    return buffer.toString('utf8');
+  }
+  return buffer.toString('utf8');
+}
+
+function stripHtmlToText(html = '') {
+  const withoutScripts = String(html)
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, ' ')
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, ' ')
+    .replace(/<noscript\b[^<]*(?:(?!<\/noscript>)<[^<]*)*<\/noscript>/gi, ' ');
+  const text = withoutScripts
+    .replace(/<[^>]+>/g, '\n')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\r/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return text;
+}
+
+function extractHtmlTitle(html = '') {
+  const match = String(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (!match) return '';
+  return match[1].replace(/\s+/g, ' ').trim();
 }
 
 function killChildProcess(child) {
@@ -273,23 +340,50 @@ function hasExceededOutputLimit(stdoutBytes, stderrBytes) {
 }
 
 function userCanViewChannel(channel, requester) {
-  if (!channel?.guild || !requester) return true;
+  if (!requester) return false;
+  if (!channel?.guild) {
+    if (!channel?.isDMBased?.()) return false;
+    const requesterId = String(requester.id || '');
+    if (!requesterId) return false;
+    const participantIds = new Set();
+    if (channel.recipient?.id) participantIds.add(String(channel.recipient.id));
+    if (channel.recipients?.values) {
+      for (const user of channel.recipients.values()) {
+        if (user?.id) participantIds.add(String(user.id));
+      }
+    }
+    return participantIds.has(requesterId);
+  }
   const permissions = channel.permissionsFor(requester);
   return Boolean(permissions?.has(PermissionFlagsBits.ViewChannel));
 }
 
-function userCanReadChannelHistory(channel, requester) {
-  if (!channel?.guild || !requester) return true;
-  const permissions = channel.permissionsFor(requester);
-  return Boolean(
-    permissions?.has(PermissionFlagsBits.ViewChannel)
-    && permissions?.has(PermissionFlagsBits.ReadMessageHistory)
-  );
+function userCanReadChannelHistory(channel, message) {
+  const requesterMember = message?.member || null;
+  const requesterUser = message?.author || null;
+
+  if (!channel?.guild) {
+    if (!channel?.isDMBased?.()) return false;
+    if (!requesterUser?.id) return false;
+    if (String(channel.id) !== String(message?.channelId || '')) return false;
+
+    const participantIds = new Set();
+    if (channel.recipient?.id) participantIds.add(String(channel.recipient.id));
+    if (channel.recipients?.values) {
+      for (const user of channel.recipients.values()) {
+        if (user?.id) participantIds.add(String(user.id));
+      }
+    }
+    return participantIds.has(String(requesterUser.id));
+  }
+
+  if (!requesterMember) return false;
+  const permissions = channel.permissionsFor(requesterMember);
+  return Boolean(permissions?.has(PermissionFlagsBits.ViewChannel) && permissions?.has(PermissionFlagsBits.ReadMessageHistory));
 }
 
 async function assertCanReadChannelHistory(channel, message) {
-  const requester = message?.member || message?.author;
-  if (!userCanReadChannelHistory(channel, requester)) {
+  if (!userCanReadChannelHistory(channel, message)) {
     throw new Error('You do not have permission to read this channel history');
   }
 }
@@ -1363,16 +1457,44 @@ async function executeTool(name, args = {}, context) {
         if (action === 'read') {
           const url = String(args.url || '').trim();
           if (!url) return { error: 'url is required' };
-          const result = await runProcess('python3', [path.join(SCRIPTS_ROOT, 'fetch_page.py')], {
-            cwd: ROOT,
-            input: { url, max_chars: args.max_chars || 12000 },
-            timeoutMs: 45000,
-          });
+          const maxChars = Math.min(Math.max(Number(args.max_chars) || 12000, 500), 50000);
+          let downloaded;
           try {
-            return JSON.parse(result.stdout || '{}');
-          } catch {
-            return { error: result.error || result.stderr || 'web read failed' };
+            downloaded = await fetchUrlToBuffer(url, {
+              maxBytes: Math.max(MAX_DOWNLOAD_BYTES, maxChars * 4),
+              timeoutMs: 45000,
+              headers: {
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              },
+            });
+          } catch (error) {
+            return { error: error.message || String(error) };
           }
+
+          const contentType = downloaded.contentType || '';
+          const textBody = decodeBufferToText(downloaded.buffer, contentType);
+          const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType) || textBody.trimStart().startsWith('<');
+
+          if (!isHtml) {
+            return {
+              url: downloaded.finalUrl,
+              status: 200,
+              content_type: contentType,
+              text: textBody.slice(0, maxChars),
+              truncated: textBody.length > maxChars,
+            };
+          }
+
+          const title = extractHtmlTitle(textBody);
+          const renderedText = stripHtmlToText(textBody);
+          return {
+            url: downloaded.finalUrl,
+            status: 200,
+            content_type: contentType,
+            title,
+            text: renderedText.slice(0, maxChars),
+            truncated: renderedText.length > maxChars,
+          };
         }
 
         return { error: `Unknown web action: ${action}` };
@@ -1392,6 +1514,10 @@ async function executeTool(name, args = {}, context) {
             timeoutMs,
             env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' },
           });
+        }
+
+        if (!ALLOW_HOST_EXECUTION) {
+          return { error: 'Host execution is disabled. Enable Docker isolation or set ALLOW_HOST_EXECUTION=true for local-only use.' };
         }
 
         const result = await runProcess('bash', ['-lc', command], {
@@ -1424,6 +1550,10 @@ async function executeTool(name, args = {}, context) {
           });
           await fs.unlink(codeFile).catch(() => {});
           return result;
+        }
+
+        if (!ALLOW_HOST_EXECUTION) {
+          return { error: 'Host execution is disabled. Enable Docker isolation or set ALLOW_HOST_EXECUTION=true for local-only use.' };
         }
 
         const result = await runProcess('python3', ['-'], {
@@ -1930,6 +2060,7 @@ export {
   DOCKER_MEMORY_LIMIT,
   DOCKER_CPU_LIMIT,
   ENABLE_DOCKER_ISOLATION,
+  ALLOW_HOST_EXECUTION,
   TEXT_FILE_EXTENSIONS,
   IMAGE_FILE_EXTENSIONS,
   OWNER_USER_ID,
