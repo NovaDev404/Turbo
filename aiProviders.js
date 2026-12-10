@@ -497,7 +497,7 @@ async function createChatCompletion({
       model: modelForProvider(provider),
       messages,
       temperature,
-      max_tokens,
+      max_tokens: provider === 'ally' ? 110000 : max_tokens,
     };
 
     if (Array.isArray(tools) && tools.length) {

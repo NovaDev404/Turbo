@@ -205,7 +205,8 @@ async function fetchUrlToBuffer(inputUrl, {
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const dispatcher = createPinnedDispatcher(
+    const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
+    const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.selectedAddress,
       current.selectedFamily,
@@ -215,11 +216,11 @@ async function fetchUrlToBuffer(inputUrl, {
         method: 'GET',
         redirect: 'manual',
         headers: {
-          'User-Agent': 'TurboBot/1.0',
+          'User-Agent': isGitHub ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' : 'TurboBot/1.0',
           ...headers,
         },
         signal: controller.signal,
-        dispatcher,
+        ...(dispatcher ? { dispatcher } : {}),
       });
 
       if ([301, 302, 303, 307, 308].includes(response.status)) {
@@ -270,7 +271,7 @@ async function fetchUrlToBuffer(inputUrl, {
       throw error;
     } finally {
       clearTimeout(timer);
-      await dispatcher.close().catch(() => {});
+      if (dispatcher) await dispatcher.close().catch(() => {});
     }
   }
 
