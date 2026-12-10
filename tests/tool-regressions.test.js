@@ -2,9 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  analyzeImageWithGemini,
   interactionToChatCompletion,
   toGeminiInput,
 } from '../src/providers/gemini.js';
+
+import { analyzeImageWithOpenRouter } from '../src/providers/openrouter.js';
 
 import { analyzeImageWithAlly } from '../src/providers/ally.js';
 
@@ -60,6 +63,228 @@ test('Ally vision sends OpenAI-compatible multimodal content to the Personal API
   }
 });
 
+
+test('Gemini vision uses the native inline image format and API-key header', async () => {
+  const originalFetch = globalThis.fetch;
+  let request;
+
+  globalThis.fetch = async (url, options) => {
+    request = { url, options, body: JSON.parse(options.body) };
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          candidates: [{
+            content: { parts: [{ text: 'A red car.' }, { text: ' Parked outside.' }] },
+            finishReason: 'STOP',
+          }],
+        });
+      },
+    };
+  };
+
+  try {
+    const result = await analyzeImageWithGemini({
+      apiKey: 'gemini-test-key',
+      model: 'gemini-2.5-flash',
+      prompt: 'Describe this picture.',
+      mimeType: 'image/jpeg',
+      base64Data: 'dGVzdA==',
+    });
+
+    assert.equal(result, 'A red car.\\n Parked outside.');
+    assert.equal(
+      request.url,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    );
+    assert.equal(request.options.headers['x-goog-api-key'], 'gemini-test-key');
+    assert.equal(request.url.includes('key='), false);
+    assert.equal(request.body.contents[0].role, 'user');
+    assert.equal(request.body.contents[0].parts[0].text, 'Describe this picture.');
+    assert.deepEqual(request.body.contents[0].parts[1].inline_data, {
+      mime_type: 'image/jpeg',
+      data: 'dGVzdA==',
+    });
+    assert.ok(request.options.signal instanceof AbortSignal);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Gemini vision preserves HTTP status and structured API errors', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 429,
+    async text() {
+      return JSON.stringify({
+        error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded.' },
+      });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      analyzeImageWithGemini({
+        apiKey: 'gemini-test-key',
+        model: 'gemini-2.5-flash',
+        mimeType: 'image/png',
+        base64Data: 'dGVzdA==',
+      }),
+      error => {
+        assert.equal(error.status, 429);
+        assert.equal(error.statusCode, 429);
+        assert.equal(error.message, 'Quota exceeded.');
+        assert.equal(error.code, 429);
+        assert.equal(error.error.status, 'RESOURCE_EXHAUSTED');
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Gemini vision treats blocked or empty candidate output as a provider failure', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        candidates: [{ content: { parts: [] }, finishReason: 'SAFETY' }],
+      });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      analyzeImageWithGemini({
+        apiKey: 'gemini-test-key',
+        model: 'gemini-2.5-flash',
+        base64Data: 'dGVzdA==',
+      }),
+      error => {
+        assert.equal(error.status, 502);
+        assert.match(error.message, /finish reason: SAFETY/);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OpenRouter vision sends an OpenAI-compatible base64 image and parses text parts', async () => {
+  const originalFetch = globalThis.fetch;
+  let request;
+  globalThis.fetch = async (url, options) => {
+    request = { url, options, body: JSON.parse(options.body) };
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          choices: [{
+            message: {
+              content: [
+                { type: 'text', text: 'A blue bicycle.' },
+                { type: 'text', text: ' It has a basket.' },
+              ],
+            },
+            finish_reason: 'stop',
+          }],
+        });
+      },
+    };
+  };
+
+  try {
+    const result = await analyzeImageWithOpenRouter({
+      apiKey: 'openrouter-test-key',
+      model: 'nvidia/nemotron-3.5-super-vl:free',
+      prompt: 'What is shown?',
+      mimeType: 'image/jpeg',
+      base64Data: 'dGVzdA==',
+    });
+
+    assert.equal(result, 'A blue bicycle.\\n It has a basket.');
+    assert.equal(request.url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(request.options.headers.Authorization, 'Bearer openrouter-test-key');
+    assert.equal(request.body.model, 'nvidia/nemotron-3.5-super-vl:free');
+    assert.equal(request.body.messages[0].content[0].text, 'What is shown?');
+    assert.equal(
+      request.body.messages[0].content[1].image_url.url,
+      'data:image/jpeg;base64,dGVzdA==',
+    );
+    assert.ok(request.options.signal instanceof AbortSignal);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OpenRouter vision preserves HTTP status and structured API errors', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 413,
+    async text() {
+      return JSON.stringify({
+        error: { code: 'payload_too_large', message: 'Image payload is too large.' },
+      });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      analyzeImageWithOpenRouter({
+        apiKey: 'openrouter-test-key',
+        model: 'nvidia/nemotron-3.5-super-vl:free',
+        base64Data: 'dGVzdA==',
+      }),
+      error => {
+        assert.equal(error.status, 413);
+        assert.equal(error.statusCode, 413);
+        assert.equal(error.message, 'Image payload is too large.');
+        assert.equal(error.code, 'payload_too_large');
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('OpenRouter vision treats empty model output as a provider failure', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async text() {
+      return JSON.stringify({
+        choices: [{ message: { content: null }, finish_reason: 'length' }],
+      });
+    },
+  });
+
+  try {
+    await assert.rejects(
+      analyzeImageWithOpenRouter({
+        apiKey: 'openrouter-test-key',
+        model: 'nvidia/nemotron-3.5-super-vl:free',
+        base64Data: 'dGVzdA==',
+      }),
+      error => {
+        assert.equal(error.status, 502);
+        assert.match(error.message, /finish reason: length/);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 test('Gemini Interactions tool steps retain signatures and opaque fields', () => {
   const functionCall = {
     type: 'function_call',
