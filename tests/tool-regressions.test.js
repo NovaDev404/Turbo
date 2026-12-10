@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  interactionToChatCompletion,
+  toGeminiInput,
+} from '../src/providers/gemini.js';
+
+import {
+  normalizeToolName,
+  parseToolArguments,
+  toolResultFailed,
+} from '../src/agent/index.js';
+
+test('Gemini Interactions tool steps retain signatures and opaque fields', () => {
+  const functionCall = {
+    type: 'function_call',
+    id: 'call_run_bash_1',
+    name: 'default_api:run_bash',
+    arguments: { command: 'printf ok' },
+    signature: 'function-call-signature',
+    provider_metadata: { marker: 'preserve-me' },
+  };
+
+  const interaction = interactionToChatCompletion({
+    id: 'interaction-1',
+    steps: [
+      {
+        type: 'thought',
+        signature: 'thought-signature',
+        provider_metadata: { marker: 'thought-metadata' },
+      },
+      functionCall,
+    ],
+  });
+
+  const assistantMessage = interaction.choices[0].message;
+  assert.equal(
+    assistantMessage.tool_calls[0].extra_content.google.thought_signature,
+    'function-call-signature',
+  );
+
+  const { input } = toGeminiInput([
+    { role: 'user', content: 'Run a harmless command.' },
+    assistantMessage,
+    { role: 'tool', tool_call_id: 'call_run_bash_1', content: 'ok' },
+  ]);
+
+  const replayedThought = input.find(step => step.type === 'thought');
+  const replayedCall = input.find(step => step.type === 'function_call');
+  const functionResult = input.find(step => step.type === 'function_result');
+
+  assert.equal(replayedThought.signature, 'thought-signature');
+  assert.deepEqual(replayedThought.provider_metadata, { marker: 'thought-metadata' });
+  assert.deepEqual(replayedCall, functionCall);
+  assert.equal(functionResult.call_id, functionCall.id);
+  assert.equal(functionResult.name, functionCall.name);
+});
+
+test('Gemini accepts Chat Completions Google signature metadata', () => {
+  const { input } = toGeminiInput([
+    { role: 'user', content: 'Check this request.' },
+    {
+      role: 'assistant',
+      tool_calls: [
+        {
+          id: 'call-2',
+          type: 'function',
+          extra_content: {
+            google: { thought_signature: 'chat-completions-signature' },
+          },
+          function: {
+            name: 'run_bash',
+            arguments: '{"command":"pwd"}',
+          },
+        },
+      ],
+    },
+    { role: 'tool', tool_call_id: 'call-2', content: 'sandbox' },
+  ]);
+
+  const functionCall = input.find(step => step.type === 'function_call');
+  const functionResult = input.find(step => step.type === 'function_result');
+
+  assert.equal(functionCall.signature, 'chat-completions-signature');
+  assert.deepEqual(functionCall.arguments, { command: 'pwd' });
+  assert.equal(functionResult.call_id, 'call-2');
+  assert.equal(functionResult.name, 'run_bash');
+});
+
+test('Gemini creates a matching ID when the interaction omits one', () => {
+  const interaction = interactionToChatCompletion({
+    id: 'interaction-2',
+    steps: [
+      {
+        type: 'function_call',
+        name: 'run_bash',
+        arguments: { command: 'pwd' },
+        signature: 'signature-without-id',
+      },
+    ],
+  });
+
+  const assistantMessage = interaction.choices[0].message;
+  const callId = assistantMessage.tool_calls[0].id;
+  const { input } = toGeminiInput([
+    { role: 'user', content: 'Run it.' },
+    assistantMessage,
+    { role: 'tool', tool_call_id: callId, content: 'sandbox' },
+  ]);
+
+  assert.ok(callId);
+  assert.equal(input.find(step => step.type === 'function_call').id, callId);
+  assert.equal(input.find(step => step.type === 'function_result').call_id, callId);
+});
+
+test('agent normalises namespaced tool names and parses arguments safely', () => {
+  assert.equal(normalizeToolName('default_api:run_bash'), 'run_bash');
+  assert.deepEqual(parseToolArguments('{"action":"search"}'), { action: 'search' });
+  assert.deepEqual(parseToolArguments({ action: 'recent_messages' }), { action: 'recent_messages' });
+  assert.deepEqual(parseToolArguments('{invalid json'), {});
+});
+
+test('agent status distinguishes successful data results from failures', () => {
+  assert.equal(toolResultFailed({ count: 4, messages: [] }), false);
+  assert.equal(toolResultFailed({ ok: true, path: 'attachments/file.txt' }), false);
+  assert.equal(toolResultFailed({ error: 'Missing permission' }), true);
+  assert.equal(toolResultFailed({ ok: false, error: 'Not found' }), true);
+});
