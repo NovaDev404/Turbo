@@ -12,6 +12,11 @@ import {
   toolResultFailed,
 } from '../src/agent/index.js';
 
+import {
+  fetchChannelMessages,
+  userCanReadChannelHistory,
+} from '../tools.js';
+
 test('Gemini Interactions tool steps retain signatures and opaque fields', () => {
   const functionCall = {
     type: 'function_call',
@@ -128,11 +133,6 @@ test('agent status distinguishes successful data results from failures', () => {
   assert.equal(toolResultFailed({ ok: false, error: 'Not found' }), true);
 });
 
-
-import {
-  fetchChannelMessages,
-  userCanReadChannelHistory,
-} from '../tools.js';
 
 test('Discord message history paginates without repeating or skipping messages', async () => {
   const allMessages = Array.from({ length: 150 }, (_, index) => {
