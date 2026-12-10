@@ -140,7 +140,7 @@ function buildStatusMessage({ phase, detail, summary, activeTool = null }) {
     return `⏳ ${activeTool?.detail || detail || 'Working on that'}…`;
   }
   if (phase === 'tool_done') {
-    return `✓ ${detail || 'Finished'}${summary ? ` — ${summary}` : ''}`;
+    return `✓ ${detail || 'Finished'}${summary ? ` - ${summary}` : ''}`;
   }
   return 'Working on that…';
 }
@@ -160,7 +160,7 @@ async function safeEdit(statusMessage, content, files) {
 async function handleChatMessage(message) {
   const currentTurn = messageToChatTurn(message, client.user.id);
   if (!currentTurn || currentTurn.role !== 'user') {
-    await message.reply('Hey — say my name with a question or message and I will jump in.');
+    await message.reply('Hey! Say my name with a question or message and I will jump in.');
     return;
   }
 

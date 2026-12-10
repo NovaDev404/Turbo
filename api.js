@@ -4,12 +4,12 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs } from './aiProviders.js';
+import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs, createProviderClient } from './aiProviders.js';
 import { buildWebSystemPrompt } from './systemPrompt.js';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PROVIDER_ORDER = ['gemini', 'openrouter'];
+const PROVIDER_ORDER = ['ally', 'gemini', 'openrouter'];
 
 const app = express();
 const PORT = process.env.API_PORT || 3001;
@@ -96,143 +96,21 @@ app.use(cors({
 app.use('/chat', rateLimitChat, requireApiToken);
 app.use(express.json({ limit: '256kb' }));
 
-function messageText(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content.map(part => (typeof part?.text === 'string' ? part.text : '')).filter(Boolean).join('\n');
-  }
-  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
-  return content == null ? '' : String(content);
-}
-
-function geminiTextContent(text) {
-  return [{ type: 'text', text }];
-}
-
-function toGeminiInput(messages) {
-  const input = [];
-  const systemParts = [];
-
-  for (const message of (Array.isArray(messages) ? messages : []).filter(Boolean)) {
-    if (message.role === 'system') {
-      const text = messageText(message.content).trim();
-      if (text) systemParts.push(text);
-      continue;
-    }
-
-    if (message.role === 'user') {
-      const text = messageText(message.content).trim();
-      if (text) input.push({ type: 'user_input', content: geminiTextContent(text) });
-      continue;
-    }
-
-    if (message.role === 'assistant') {
-      const text = messageText(message.content).trim();
-      if (text) input.push({ type: 'model_output', content: geminiTextContent(text) });
-      continue;
-    }
-  }
-
-  return {
-    input,
-    systemInstruction: systemParts.join('\n\n'),
-  };
-}
-
-async function sleep(ms) {
-  await new Promise(resolve => setTimeout(resolve, ms));
-}
-
-async function streamGemini(messages, apiKey, model) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?key=${apiKey}`;
-
-  // Convert messages to Gemini format
-  const contents = [];
-  let systemInstruction = '';
-
-  for (const msg of messages) {
-    if (msg.role === 'system') {
-      systemInstruction = msg.content;
-    } else if (msg.role === 'user') {
-      contents.push({
-        role: 'user',
-        parts: [{ text: msg.content }]
-      });
-    } else if (msg.role === 'assistant') {
-      contents.push({
-        role: 'model',
-        parts: [{ text: msg.content }]
-      });
-    }
-  }
-
-  const data = {
-    contents,
-    generationConfig: {
-      temperature: 0.7,
-      maxOutputTokens: 2048,
-    }
-  };
-
-  if (systemInstruction) {
-    data.systemInstruction = {
-      parts: [{ text: systemInstruction }]
-    };
-  }
-
-  let response;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    response = await fetch(`${url}&alt=sse`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(data),
-    });
-
-    if (response.ok) break;
-    if (response.status === 429 && attempt < 3) {
-      const errorBody = await response.json().catch(() => ({}));
-      const waitMs = retryDelayMs(errorBody.error || errorBody, response);
-      console.log(`[Turbo API] Gemini rate limited. Retrying in ${Math.ceil(waitMs / 1000)}s.`);
-      await sleep(waitMs);
-      continue;
-    }
-
-    const errorText = await response.text();
-    throw new Error(`Gemini API error: ${response.status} - ${errorText}`);
-  }
-
-  return response.body;
-}
-
-async function streamOpenRouter(messages, apiKey, model) {
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': 'Turbo',
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true,
-      temperature: 0.7,
-      max_tokens: 2048,
-    }),
+async function streamWithProvider(provider, apiKey, model, messages) {
+  const client = createProviderClient(provider, apiKey);
+  const maxTokens = provider === 'ally' ? 110000 : 2048;
+  const response = await client.chat.completions.create({
+    model,
+    messages,
+    stream: true,
+    temperature: 0.7,
+    max_tokens: maxTokens,
   });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`OpenRouter API error: ${response.status} - ${errorText}`);
-  }
-
   return response.body;
 }
 
 async function streamWithProviders(messages) {
-  let lastError = new Error('No usable Gemini or OpenRouter keys in preferences.json');
+  let lastError = new Error('No usable Ally, Gemini, or OpenRouter keys in preferences.json');
 
   for (const provider of PROVIDER_ORDER) {
     const config = readConfig();
@@ -244,9 +122,7 @@ async function streamWithProviders(messages) {
 
       try {
         console.log(`[Turbo API] Using ${provider} key ${index + 1} of ${keys.length}.`);
-        const stream = provider === 'gemini'
-          ? await streamGemini(messages, key, model)
-          : await streamOpenRouter(messages, key, model);
+        const stream = await streamWithProvider(provider, key, model, messages);
         return { stream, provider };
       } catch (error) {
         lastError = error;
