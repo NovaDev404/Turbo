@@ -1047,7 +1047,12 @@ async function resolveAttachmentCandidates(context, args = {}) {
       const channel = await context.client.channels.fetch(channelId);
       if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
       await assertCanReadChannelHistory(channel, context.message);
-      target = await channel.messages.fetch(args.message_id);
+      try {
+        target = await channel.messages.fetch(args.message_id);
+      } catch (error) {
+        if (isUnknownDiscordMessage(error)) throw unknownDiscordMessageError();
+        throw error;
+      }
     }
     scopedMessages = [target];
   } else if (args.channel_id) {
@@ -1098,41 +1103,187 @@ function attachmentCandidatesError(candidates, messages) {
   };
 }
 
-async function fetchAttachmentBuffer(candidate) {
+function isUnknownDiscordMessage(error) {
+  return Number(error?.code || error?.rawError?.code) === 10008;
+}
+
+function unknownDiscordMessageError() {
+  return new Error(
+    'Discord could not find that message (10008: Unknown Message). It may have been deleted, or the channel/message ID may be incorrect. Ask the user to resend the attachment.',
+  );
+}
+
+function formatDownloadError(error) {
+  const parts = [];
+  const seen = new Set();
+  let current = error;
+  while (current && parts.length < 4) {
+    const code = current.code || current.errno || null;
+    const message = typeof current.message === 'string' ? current.message.trim() : '';
+    const detail = [code, message].filter(Boolean).join(': ');
+    if (detail && !seen.has(detail)) {
+      parts.push(detail);
+      seen.add(detail);
+    }
+    current = current.cause;
+  }
+  return parts.join(' -> ') || 'unknown download error';
+}
+
+function isRetryableAttachmentError(error) {
+  const status = Number(error?.status || error?.statusCode || 0);
+  if (status) return status === 408 || status === 425 || status === 429 || status >= 500;
+
+  const retryableCodes = new Set([
+    'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH',
+    'EHOSTUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  ]);
+  let current = error;
+  while (current) {
+    if (retryableCodes.has(String(current.code || ''))) return true;
+    current = current.cause;
+  }
+  return error?.name === 'TypeError' && /fetch failed/i.test(error.message || '');
+}
+
+function isDiscordAttachmentUrlExpired(inputUrl, now = Date.now()) {
+  try {
+    const url = new URL(String(inputUrl));
+    if (!url.hostname.endsWith('discordapp.com') && !url.hostname.endsWith('discordapp.net')) {
+      return false;
+    }
+    const expires = url.searchParams.get('ex');
+    if (!expires || !/^[0-9a-f]+$/i.test(expires)) return false;
+    const expiresAt = Number.parseInt(expires, 16) * 1000;
+    return Number.isFinite(expiresAt) && expiresAt <= now + 30000;
+  } catch {
+    return false;
+  }
+}
+
+function attachmentUrlsForCandidate(candidate) {
   const attachment = candidate.attachment || {};
-  const urls = [...new Set([
+  return [...new Set([
     attachment.url,
     attachment.proxyURL,
     attachment.proxy_url,
     candidate.summary?.url,
     candidate.summary?.proxy_url,
   ].filter(Boolean))];
+}
 
-  if (!urls.length) throw new Error('Attachment has no downloadable URL');
+async function refreshDiscordAttachmentCandidate(candidate, context) {
+  const message = candidate.message;
+  const messageId = message?.id || candidate.summary?.message_id;
+  const channelId = message?.channelId || message?.channel?.id || candidate.summary?.channel_id;
 
-  const failures = [];
+  if (!messageId || !channelId || !context?.client?.channels?.fetch) return null;
+
+  const channel = await context.client.channels.fetch(String(channelId));
+  if (!channel?.messages?.fetch) {
+    throw new Error('Could not refresh the attachment URL because the source channel is unavailable');
+  }
+
+  await assertCanReadChannelHistory(channel, context.message);
+
+  let refreshedMessage;
+  try {
+    refreshedMessage = await channel.messages.fetch(String(messageId));
+  } catch (error) {
+    if (isUnknownDiscordMessage(error)) throw unknownDiscordMessageError();
+    throw new Error('Could not refresh the Discord attachment URL: ' + formatDownloadError(error));
+  }
+
+  const refreshedCandidates = collectAttachmentCandidates([refreshedMessage]);
+  const attachmentId = candidate.attachment?.id || candidate.summary?.id;
+  const filename = attachmentName(candidate.attachment);
+  const refreshed = refreshedCandidates.find(item => (
+    attachmentId && String(item.attachment?.id) === String(attachmentId)
+  )) || refreshedCandidates.find(item => (
+    filename && attachmentName(item.attachment) === filename
+  ));
+
+  if (!refreshed) {
+    throw new Error(
+      'The source Discord message still exists, but attachment "' + filename + '" is no longer attached to it.',
+    );
+  }
+
+  return refreshed;
+}
+
+async function fetchAttachmentUrls(candidate, urls, failures) {
   for (const url of urls) {
+    let hostname = 'attachment host';
     try {
-      // Discord CDN often blocks bot user agents, use browser-like UA
-      const isDiscordCdn = url.includes('discord.com') || url.includes('discordapp.net');
-      const { buffer, contentType, finalUrl } = await fetchUrlToBuffer(url, {
-        maxBytes: MAX_DOWNLOAD_BYTES,
-        headers: isDiscordCdn ? {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        } : {},
-      });
+      hostname = new URL(url).hostname;
+    } catch {
+      // fetchUrlToBuffer() will report invalid URLs.
+    }
 
-      return {
-        buffer,
-        contentType: contentType || attachmentContentType(attachment),
-        finalUrl,
-      };
-    } catch (error) {
-      failures.push(error.message || String(error));
+    for (let attempt = 1; attempt <= ATTACHMENT_FETCH_ATTEMPTS; attempt += 1) {
+      try {
+        const isDiscordCdn = hostname.includes('discord.com') || hostname.includes('discordapp.net');
+        const result = await fetchUrlToBuffer(url, {
+          maxBytes: MAX_DOWNLOAD_BYTES,
+          headers: isDiscordCdn ? {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          } : {},
+        });
+        return {
+          ...result,
+          contentType: result.contentType || attachmentContentType(candidate.attachment),
+        };
+      } catch (error) {
+        failures.push(hostname + ': ' + formatDownloadError(error));
+        if (attempt >= ATTACHMENT_FETCH_ATTEMPTS || !isRetryableAttachmentError(error)) break;
+        const delay = ATTACHMENT_FETCH_RETRY_DELAY_MS * attempt;
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      }
     }
   }
 
-  throw new Error(`Attachment download failed: ${failures.join('; ') || 'unknown error'}`);
+  return null;
+}
+
+async function fetchAttachmentBuffer(candidate, { context = null } = {}) {
+  const originalUrls = attachmentUrlsForCandidate(candidate);
+  if (!originalUrls.length) throw new Error('Attachment has no downloadable URL');
+
+  const failures = [];
+  const urlsAlreadyExpired = originalUrls.every(url => isDiscordAttachmentUrlExpired(url));
+  let currentCandidate = candidate;
+  let refreshed = false;
+
+  // Refresh a cached signed URL before trying it if Discord's expiry passed.
+  if (urlsAlreadyExpired && context) {
+    currentCandidate = await refreshDiscordAttachmentCandidate(candidate, context) || candidate;
+    refreshed = currentCandidate !== candidate;
+  }
+
+  const firstAttempt = await fetchAttachmentUrls(
+    currentCandidate,
+    attachmentUrlsForCandidate(currentCandidate),
+    failures,
+  );
+  if (firstAttempt) return firstAttempt;
+
+  // A fresh message fetch gives us newly signed CDN URLs. This also handles
+  // cached attachment objects whose URL expired after entering Turbo's context.
+  if (!refreshed && context) {
+    const freshCandidate = await refreshDiscordAttachmentCandidate(candidate, context);
+    if (freshCandidate) {
+      const refreshedAttempt = await fetchAttachmentUrls(
+        freshCandidate,
+        attachmentUrlsForCandidate(freshCandidate),
+        failures,
+      );
+      if (refreshedAttempt) return refreshedAttempt;
+    }
+  }
+
+  throw new Error('Attachment download failed: ' + (failures.join('; ') || 'unknown error'));
 }
 
 async function pathExists(filePath) {
@@ -1192,7 +1343,7 @@ async function downloadDiscordAttachment(context, args = {}, options = {}) {
   if (candidates.length > 1) return attachmentCandidatesError(candidates, messages);
 
   const candidate = candidates[0];
-  const { buffer, contentType } = await fetchAttachmentBuffer(candidate);
+  const { buffer, contentType } = await fetchAttachmentBuffer(candidate, { context });
   const filename = candidate.summary?.name || args.filename || `attachment-${Date.now()}`;
   const saved = await saveBufferToSandbox({
     buffer,
@@ -1887,7 +2038,12 @@ async function executeTool(name, args = {}, context) {
             const channel = await client.channels.fetch(channelId);
             if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
             await assertCanReadChannelHistory(channel, message);
-            target = await channel.messages.fetch(args.message_id);
+            try {
+              target = await channel.messages.fetch(args.message_id);
+            } catch (error) {
+              if (isUnknownDiscordMessage(error)) throw unknownDiscordMessageError();
+              throw error;
+            }
           }
           return {
             message_id: target.id,
@@ -2205,6 +2361,7 @@ async function executeTool(name, args = {}, context) {
 export {
   downloadDiscordAttachment,
   fetchAttachmentBuffer,
+  isDiscordAttachmentUrlExpired,
   getContextMessages,
   resolveAttachmentCandidates,
   runProcess,
