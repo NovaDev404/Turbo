@@ -123,6 +123,16 @@ function isAllowedDomain(hostname) {
   return ALLOWED_DOWNLOAD_DOMAINS.some(domain => lowered === domain || lowered.endsWith(`.${domain}`));
 }
 
+function isDiscordCdnHostname(hostname) {
+  const value = String(hostname || '').toLowerCase();
+  return value === 'discord.com'
+    || value.endsWith('.discord.com')
+    || value === 'discordapp.com'
+    || value.endsWith('.discordapp.com')
+    || value === 'discordapp.net'
+    || value.endsWith('.discordapp.net');
+}
+
 async function validateOutboundUrl(inputUrl) {
   let parsed;
   try {
@@ -161,8 +171,13 @@ async function validateOutboundUrl(inputUrl) {
   let addresses = [];
   try {
     addresses = await dns.lookup(hostname, { all: true, verbatim: true });
-  } catch {
-    throw new Error('Could not resolve hostname');
+  } catch (error) {
+    const resolveError = new Error(
+      'Could not resolve hostname "' + hostname + '"' +
+      (error?.code ? ' (' + error.code + ')' : ''),
+    );
+    resolveError.cause = error;
+    throw resolveError;
   }
   if (!addresses.length) {
     throw new Error('Could not resolve hostname');
@@ -233,7 +248,7 @@ async function fetchUrlToBuffer(inputUrl, {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
-    const isDiscordCdn = current.url.hostname.includes('discord.com') || current.url.hostname.includes('discordapp.net');
+    const isDiscordCdn = isDiscordCdnHostname(current.url.hostname);
     const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.addresses || [{
@@ -1224,7 +1239,7 @@ async function fetchAttachmentUrls(candidate, urls, failures) {
 
     for (let attempt = 1; attempt <= ATTACHMENT_FETCH_ATTEMPTS; attempt += 1) {
       try {
-        const isDiscordCdn = hostname.includes('discord.com') || hostname.includes('discordapp.net');
+        const isDiscordCdn = isDiscordCdnHostname(hostname);
         const result = await fetchUrlToBuffer(url, {
           maxBytes: MAX_DOWNLOAD_BYTES,
           headers: isDiscordCdn ? {
@@ -2362,6 +2377,7 @@ export {
   downloadDiscordAttachment,
   fetchAttachmentBuffer,
   isDiscordAttachmentUrlExpired,
+  isDiscordCdnHostname,
   getContextMessages,
   resolveAttachmentCandidates,
   runProcess,
