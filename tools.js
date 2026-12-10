@@ -1,9 +1,11 @@
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import fssync from 'fs';
+import dns from 'dns/promises';
+import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { AttachmentBuilder } from 'discord.js';
+import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
 import {
   analyzeImageWithGemini,
   analyzeImageWithOpenRouter,
@@ -24,10 +26,19 @@ const OWNER_USER_ID = process.env.OWNER_USER_ID || '1343335014502498388';
 const MAX_DOWNLOAD_BYTES = Number(process.env.MAX_DOWNLOAD_BYTES || 50 * 1024 * 1024);
 const MAX_IMAGE_BYTES = Number(process.env.MAX_IMAGE_BYTES || 20 * 1024 * 1024);
 const MAX_CONTEXT_MESSAGES = 30;
+const MAX_PROCESS_OUTPUT_BYTES = Number(process.env.MAX_PROCESS_OUTPUT_BYTES || 2 * 1024 * 1024);
+const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 20000);
+const MAX_REDIRECTS = Number(process.env.MAX_REDIRECTS || 5);
+const ALLOWED_DOWNLOAD_DOMAINS = String(process.env.ALLOWED_DOWNLOAD_DOMAINS || '')
+  .split(',')
+  .map(item => item.trim().toLowerCase())
+  .filter(Boolean);
 
 const DOCKER_IMAGE = process.env.DOCKER_IMAGE || 'python:3';
 const DOCKER_MEMORY_LIMIT = process.env.DOCKER_MEMORY_LIMIT || '512m';
 const DOCKER_CPU_LIMIT = process.env.DOCKER_CPU_LIMIT || '1.0';
+const DOCKER_PIDS_LIMIT = Number(process.env.DOCKER_PIDS_LIMIT || 128);
+const DOCKER_TMPFS_SIZE = process.env.DOCKER_TMPFS_SIZE || '64m';
 const ENABLE_DOCKER_ISOLATION = process.env.ENABLE_DOCKER_ISOLATION !== 'false';
 
 const TEXT_FILE_EXTENSIONS = new Set([
@@ -53,6 +64,248 @@ function truncate(value, max = 12000) {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
   if (text.length <= max) return text;
   return `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
+}
+
+function pathInsideRoot(rootPath, candidatePath) {
+  const normalizedRoot = path.normalize(rootPath);
+  const normalizedCandidate = path.normalize(candidatePath);
+  if (normalizedCandidate === normalizedRoot) return true;
+  return normalizedCandidate.startsWith(`${normalizedRoot}${path.sep}`);
+}
+
+function isIpAddress(hostname) {
+  return net.isIP(hostname) !== 0;
+}
+
+function ip4ToInt(ip) {
+  const parts = ip.split('.').map(part => Number(part));
+  if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return null;
+  }
+  return ((parts[0] << 24) >>> 0) + ((parts[1] << 16) >>> 0) + ((parts[2] << 8) >>> 0) + parts[3];
+}
+
+function inIpv4Range(ip, cidrBase, bits) {
+  const value = ip4ToInt(ip);
+  const base = ip4ToInt(cidrBase);
+  if (value == null || base == null) return false;
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return (value & mask) === (base & mask);
+}
+
+function isPrivateOrLocalIp(ip) {
+  const version = net.isIP(ip);
+  if (version === 4) {
+    return inIpv4Range(ip, '0.0.0.0', 8)
+      || inIpv4Range(ip, '10.0.0.0', 8)
+      || inIpv4Range(ip, '100.64.0.0', 10)
+      || inIpv4Range(ip, '127.0.0.0', 8)
+      || inIpv4Range(ip, '169.254.0.0', 16)
+      || inIpv4Range(ip, '172.16.0.0', 12)
+      || inIpv4Range(ip, '192.168.0.0', 16)
+      || inIpv4Range(ip, '224.0.0.0', 4)
+      || inIpv4Range(ip, '240.0.0.0', 4);
+  }
+  if (version === 6) {
+    const lowered = ip.toLowerCase();
+    if (lowered === '::1' || lowered === '::') return true;
+    if (lowered.startsWith('fe80:')) return true;
+    if (lowered.startsWith('fc') || lowered.startsWith('fd')) return true;
+    if (lowered.startsWith('::ffff:')) {
+      const mapped = lowered.replace(/^::ffff:/, '');
+      if (net.isIP(mapped) === 4) return isPrivateOrLocalIp(mapped);
+    }
+  }
+  return false;
+}
+
+function isBlockedHostname(hostname) {
+  const lowered = String(hostname || '').toLowerCase();
+  return lowered === 'localhost'
+    || lowered.endsWith('.localhost')
+    || lowered === 'localdomain'
+    || lowered.endsWith('.localdomain');
+}
+
+function isAllowedDomain(hostname) {
+  if (!ALLOWED_DOWNLOAD_DOMAINS.length) return true;
+  const lowered = String(hostname || '').toLowerCase();
+  return ALLOWED_DOWNLOAD_DOMAINS.some(domain => lowered === domain || lowered.endsWith(`.${domain}`));
+}
+
+async function validateOutboundUrl(inputUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(inputUrl || '').trim());
+  } catch {
+    throw new Error('Invalid URL');
+  }
+
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new Error('Only http/https URLs are allowed');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URLs with embedded credentials are not allowed');
+  }
+  if (isBlockedHostname(parsed.hostname)) {
+    throw new Error('Blocked hostname');
+  }
+  if (!isAllowedDomain(parsed.hostname)) {
+    throw new Error('Domain is not allowed by policy');
+  }
+
+  if (isIpAddress(parsed.hostname)) {
+    if (isPrivateOrLocalIp(parsed.hostname)) {
+      throw new Error('Blocked private/local IP address');
+    }
+    return parsed;
+  }
+
+  let addresses = [];
+  try {
+    addresses = await dns.lookup(parsed.hostname, { all: true, verbatim: true });
+  } catch {
+    throw new Error('Could not resolve hostname');
+  }
+  if (!addresses.length) {
+    throw new Error('Could not resolve hostname');
+  }
+  if (addresses.some(record => isPrivateOrLocalIp(record.address))) {
+    throw new Error('Resolved to blocked private/local IP address');
+  }
+  return parsed;
+}
+
+async function fetchUrlToBuffer(inputUrl, {
+  maxBytes = MAX_DOWNLOAD_BYTES,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  headers = {},
+  maxRedirects = MAX_REDIRECTS,
+} = {}) {
+  let current = await validateOutboundUrl(inputUrl);
+
+  for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(current.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'TurboBot/1.0',
+          ...headers,
+        },
+        signal: controller.signal,
+      });
+
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('location');
+        if (!location) throw new Error(`Redirect (${response.status}) missing Location header`);
+        if (redirectCount >= maxRedirects) throw new Error('Too many redirects');
+        current = await validateOutboundUrl(new URL(location, current).toString());
+        continue;
+      }
+
+      if (!response.ok) {
+        throw new Error(`Download failed (${response.status})`);
+      }
+
+      const contentLength = Number(response.headers.get('content-length'));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        throw new Error(`Download is too large (${contentLength} bytes)`);
+      }
+
+      if (!response.body) {
+        throw new Error('Download response has no body');
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          throw new Error(`Download is too large (${totalBytes} bytes)`);
+        }
+        chunks.push(chunk);
+      }
+
+      return {
+        buffer: Buffer.concat(chunks),
+        contentType: response.headers.get('content-type') || null,
+        finalUrl: current.toString(),
+      };
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        throw new Error(`Request timed out after ${timeoutMs}ms`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error('Too many redirects');
+}
+
+function killChildProcess(child) {
+  if (!child || child.killed) return;
+  if (typeof child.pid === 'number') {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch {
+      // Fallback to killing the direct child only.
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Ignore process kill errors.
+  }
+}
+
+function hasExceededOutputLimit(stdoutBytes, stderrBytes) {
+  return (stdoutBytes + stderrBytes) > MAX_PROCESS_OUTPUT_BYTES;
+}
+
+function userCanViewChannel(channel, requester) {
+  if (!channel?.guild || !requester) return true;
+  const permissions = channel.permissionsFor(requester);
+  return Boolean(permissions?.has(PermissionFlagsBits.ViewChannel));
+}
+
+function userCanReadChannelHistory(channel, requester) {
+  if (!channel?.guild || !requester) return true;
+  const permissions = channel.permissionsFor(requester);
+  return Boolean(
+    permissions?.has(PermissionFlagsBits.ViewChannel)
+    && permissions?.has(PermissionFlagsBits.ReadMessageHistory)
+  );
+}
+
+async function assertCanReadChannelHistory(channel, message) {
+  const requester = message?.member || message?.author;
+  if (!userCanReadChannelHistory(channel, requester)) {
+    throw new Error('You do not have permission to read this channel history');
+  }
+}
+
+function attachmentSandboxRootForMessage(message) {
+  if (String(message?.author?.id) === String(OWNER_USER_ID)) {
+    return SANDBOX_ROOT;
+  }
+  const safeUserId = sanitizeFilename(String(message?.author?.id || 'anonymous'), 'anonymous');
+  return path.join(SANDBOX_ROOT, 'user_attachments', safeUserId);
+}
+
+function isSandboxRootPath(targetPath, sandboxRoot = SANDBOX_ROOT) {
+  const normalized = path.normalize(targetPath);
+  const normalizedRoot = path.normalize(sandboxRoot);
+  return normalized === normalizedRoot;
 }
 
 function maskApiKey(key) {
@@ -184,17 +437,25 @@ function runProcess(command, args, { cwd, input, timeoutMs = 30000, env } = {}) 
       cwd,
       env: env || process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
 
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
-    const timer = setTimeout(() => {
+    const settle = (payload) => {
       if (settled) return;
       settled = true;
-      child.kill('SIGKILL');
-      resolve({
+      clearTimeout(timer);
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      killChildProcess(child);
+      settle({
         ok: false,
         code: null,
         stdout: truncate(stdout, 8000),
@@ -204,16 +465,37 @@ function runProcess(command, args, { cwd, input, timeoutMs = 30000, env } = {}) 
     }, timeoutMs);
 
     child.stdout.on('data', chunk => {
+      stdoutBytes += chunk.length;
+      if (hasExceededOutputLimit(stdoutBytes, stderrBytes)) {
+        killChildProcess(child);
+        settle({
+          ok: false,
+          code: null,
+          stdout: truncate(stdout, 8000),
+          stderr: truncate(`${stderr}\n[output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes]`, 4000),
+          error: `Process output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes`,
+        });
+        return;
+      }
       stdout += chunk.toString();
     });
     child.stderr.on('data', chunk => {
+      stderrBytes += chunk.length;
+      if (hasExceededOutputLimit(stdoutBytes, stderrBytes)) {
+        killChildProcess(child);
+        settle({
+          ok: false,
+          code: null,
+          stdout: truncate(stdout, 8000),
+          stderr: truncate(`${stderr}\n[output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes]`, 4000),
+          error: `Process output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes`,
+        });
+        return;
+      }
       stderr += chunk.toString();
     });
     child.on('error', error => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
+      settle({
         ok: false,
         code: null,
         stdout: truncate(stdout, 8000),
@@ -222,10 +504,7 @@ function runProcess(command, args, { cwd, input, timeoutMs = 30000, env } = {}) 
       });
     });
     child.on('close', code => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
+      settle({
         ok: code === 0,
         code,
         stdout: truncate(stdout, 12000),
@@ -240,44 +519,54 @@ function runProcess(command, args, { cwd, input, timeoutMs = 30000, env } = {}) 
   });
 }
 
-async function resolveSandboxPath(relativePath = '.') {
+async function resolvePathWithinRoot(rootPath, relativePath = '.') {
   const input = String(relativePath || '.');
   if (path.isAbsolute(input)) {
     throw new Error('Absolute paths are not allowed');
   }
   const cleaned = input.replace(/^\/+/, '');
-  const resolved = path.resolve(SANDBOX_ROOT, cleaned);
+  const rootResolved = path.resolve(rootPath);
+  const resolved = path.resolve(rootResolved, cleaned);
   const normalized = path.normalize(resolved);
-  const normalizedRoot = path.normalize(SANDBOX_ROOT);
-  if (normalized !== normalizedRoot && !normalized.startsWith(`${normalizedRoot}${path.sep}`)) {
-    throw new Error('Path escapes the sandbox');
+  const normalizedRoot = path.normalize(rootResolved);
+  if (!pathInsideRoot(normalizedRoot, normalized)) {
+    throw new Error('Path escapes the root');
   }
-  const realPath = await fs.realpath(normalized).catch(() => normalized);
-  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
-  if (realPath !== realRoot && !realPath.startsWith(`${realRoot}${path.sep}`)) {
-    throw new Error('Path escapes the sandbox (symlink)');
+
+  const realRoot = await fs.realpath(rootResolved).catch(() => rootResolved);
+  let probe = normalized;
+
+  while (true) {
+    try {
+      const realProbe = await fs.realpath(probe);
+      const suffix = path.relative(probe, normalized);
+      const rebuilt = suffix && suffix !== '.' ? path.resolve(realProbe, suffix) : realProbe;
+      if (!pathInsideRoot(realRoot, rebuilt)) {
+        throw new Error('Path escapes the root (symlink)');
+      }
+      return rebuilt;
+    } catch (error) {
+      if (error?.code && error.code !== 'ENOENT') {
+        throw error;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        throw new Error('Path resolution failed');
+      }
+      probe = parent;
+      if (!pathInsideRoot(normalizedRoot, probe)) {
+        throw new Error('Path escapes the root');
+      }
+    }
   }
-  return realPath;
+}
+
+async function resolveSandboxPath(relativePath = '.', sandboxRoot = SANDBOX_ROOT) {
+  return resolvePathWithinRoot(sandboxRoot, relativePath);
 }
 
 async function resolveWebPath(relativePath = '.') {
-  const input = String(relativePath || '.');
-  if (path.isAbsolute(input)) {
-    throw new Error('Absolute paths are not allowed');
-  }
-  const cleaned = input.replace(/^\/+/, '');
-  const resolved = path.resolve(WEB_ROOT, cleaned);
-  const normalized = path.normalize(resolved);
-  const normalizedRoot = path.normalize(WEB_ROOT);
-  if (normalized !== normalizedRoot && !normalized.startsWith(`${normalizedRoot}${path.sep}`)) {
-    throw new Error('Path escapes the web root');
-  }
-  const realPath = await fs.realpath(normalized).catch(() => normalized);
-  const realRoot = await fs.realpath(normalizedRoot).catch(() => normalizedRoot);
-  if (realPath !== realRoot && !realPath.startsWith(`${realRoot}${path.sep}`)) {
-    throw new Error('Path escapes the web root (symlink)');
-  }
-  return realPath;
+  return resolvePathWithinRoot(WEB_ROOT, relativePath);
 }
 
 function isWebRootPath(targetPath) {
@@ -318,6 +607,10 @@ async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = nul
     '--name', containerName,
     '--memory', DOCKER_MEMORY_LIMIT,
     '--cpus', DOCKER_CPU_LIMIT,
+    '--pids-limit', String(DOCKER_PIDS_LIMIT),
+    '--network=none',
+    '--read-only',
+    '--tmpfs', `/tmp:rw,noexec,nosuid,size=${DOCKER_TMPFS_SIZE}`,
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--user', `${hostUid}:${hostGid}`,
@@ -339,17 +632,34 @@ async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = nul
     const child = spawn('docker', dockerArgs, {
       env: dockerEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
 
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
-    const timer = setTimeout(() => {
+    const cleanupContainer = () => {
+      const cleanup = spawn('docker', ['rm', '-f', containerName], {
+        stdio: 'ignore',
+        detached: false,
+      });
+      cleanup.on('error', () => {});
+    };
+
+    const settle = (payload) => {
       if (settled) return;
       settled = true;
-      child.kill('SIGKILL');
-      resolve({
+      clearTimeout(timer);
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      killChildProcess(child);
+      cleanupContainer();
+      settle({
         ok: false,
         code: null,
         stdout: truncate(stdout, 8000),
@@ -359,16 +669,40 @@ async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = nul
     }, timeoutMs);
 
     child.stdout.on('data', chunk => {
+      stdoutBytes += chunk.length;
+      if (hasExceededOutputLimit(stdoutBytes, stderrBytes)) {
+        killChildProcess(child);
+        cleanupContainer();
+        settle({
+          ok: false,
+          code: null,
+          stdout: truncate(stdout, 8000),
+          stderr: truncate(`${stderr}\n[output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes]`, 4000),
+          error: `Process output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes`,
+        });
+        return;
+      }
       stdout += chunk.toString();
     });
     child.stderr.on('data', chunk => {
+      stderrBytes += chunk.length;
+      if (hasExceededOutputLimit(stdoutBytes, stderrBytes)) {
+        killChildProcess(child);
+        cleanupContainer();
+        settle({
+          ok: false,
+          code: null,
+          stdout: truncate(stdout, 8000),
+          stderr: truncate(`${stderr}\n[output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes]`, 4000),
+          error: `Process output exceeded ${MAX_PROCESS_OUTPUT_BYTES} bytes`,
+        });
+        return;
+      }
       stderr += chunk.toString();
     });
     child.on('error', error => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
+      cleanupContainer();
+      settle({
         ok: false,
         code: null,
         stdout: truncate(stdout, 8000),
@@ -377,10 +711,7 @@ async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = nul
       });
     });
     child.on('close', code => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
+      settle({
         ok: code === 0,
         code,
         stdout: truncate(stdout, 12000),
@@ -523,6 +854,7 @@ async function resolveAttachmentCandidates(context, args = {}) {
       const channelId = args.channel_id || context.message?.channelId;
       const channel = await context.client.channels.fetch(channelId);
       if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
+      await assertCanReadChannelHistory(channel, context.message);
       target = await channel.messages.fetch(args.message_id);
     }
     scopedMessages = [target];
@@ -587,28 +919,14 @@ async function fetchAttachmentBuffer(candidate) {
   const failures = [];
   for (const url of urls) {
     try {
-      const response = await fetch(url, {
-        headers: { 'User-Agent': 'TurboBot/1.0' },
+      const { buffer, contentType, finalUrl } = await fetchUrlToBuffer(url, {
+        maxBytes: MAX_DOWNLOAD_BYTES,
       });
-      if (!response.ok) {
-        failures.push(`${response.status} ${response.statusText || ''}`.trim());
-        continue;
-      }
-
-      const contentLength = Number(response.headers.get('content-length'));
-      if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
-        throw new Error(`Attachment is too large to download (${contentLength} bytes)`);
-      }
-
-      const buffer = Buffer.from(await response.arrayBuffer());
-      if (buffer.length > MAX_DOWNLOAD_BYTES) {
-        throw new Error(`Attachment is too large to download (${buffer.length} bytes)`);
-      }
 
       return {
         buffer,
-        contentType: response.headers.get('content-type') || attachmentContentType(attachment),
-        finalUrl: url,
+        contentType: contentType || attachmentContentType(attachment),
+        finalUrl,
       };
     } catch (error) {
       failures.push(error.message || String(error));
@@ -627,19 +945,19 @@ async function pathExists(filePath) {
   }
 }
 
-async function uniqueSandboxPath(relativePath) {
-  const resolved = await resolveSandboxPath(relativePath);
+async function uniqueSandboxPath(relativePath, sandboxRoot = SANDBOX_ROOT) {
+  const resolved = await resolveSandboxPath(relativePath, sandboxRoot);
   if (!(await pathExists(resolved))) {
-    return { filePath: resolved, relativePath: path.relative(SANDBOX_ROOT, resolved) };
+    return { filePath: resolved, relativePath: path.relative(sandboxRoot, resolved) };
   }
 
-  const relative = path.relative(SANDBOX_ROOT, resolved);
+  const relative = path.relative(sandboxRoot, resolved);
   const extension = path.extname(relative);
   const withoutExtension = relative.slice(0, relative.length - extension.length);
 
   for (let index = 1; index <= 1000; index += 1) {
     const candidateRelative = `${withoutExtension}-${index}${extension}`;
-    const candidatePath = await resolveSandboxPath(candidateRelative);
+    const candidatePath = await resolveSandboxPath(candidateRelative, sandboxRoot);
     if (!(await pathExists(candidatePath))) {
       return { filePath: candidatePath, relativePath: candidateRelative };
     }
@@ -648,18 +966,18 @@ async function uniqueSandboxPath(relativePath) {
   throw new Error('Could not find a unique sandbox filename');
 }
 
-async function saveBufferToSandbox({ buffer, filename, saveAs, unique = true }) {
+async function saveBufferToSandbox({ buffer, filename, saveAs, unique = true, sandboxRoot = SANDBOX_ROOT }) {
   if (saveAs) {
-    const filePath = await resolveSandboxPath(String(saveAs));
+    const filePath = await resolveSandboxPath(String(saveAs), sandboxRoot);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     await fs.writeFile(filePath, buffer);
-    return { filePath, path: path.relative(SANDBOX_ROOT, filePath), bytes: buffer.length };
+    return { filePath, path: path.relative(sandboxRoot, filePath), bytes: buffer.length };
   }
 
   const safeName = sanitizeFilename(filename);
   const candidate = path.join('attachments', safeName);
-  const target = unique ? await uniqueSandboxPath(candidate) : {
-    filePath: await resolveSandboxPath(candidate),
+  const target = unique ? await uniqueSandboxPath(candidate, sandboxRoot) : {
+    filePath: await resolveSandboxPath(candidate, sandboxRoot),
     relativePath: candidate,
   };
 
@@ -668,7 +986,8 @@ async function saveBufferToSandbox({ buffer, filename, saveAs, unique = true }) 
   return { filePath: target.filePath, path: target.relativePath, bytes: buffer.length };
 }
 
-async function downloadDiscordAttachment(context, args = {}) {
+async function downloadDiscordAttachment(context, args = {}, options = {}) {
+  const sandboxRoot = options.sandboxRoot || SANDBOX_ROOT;
   const { candidates, messages } = await resolveAttachmentCandidates(context, args);
   if (!candidates.length) return attachmentCandidatesError(candidates, messages);
   if (candidates.length > 1) return attachmentCandidatesError(candidates, messages);
@@ -681,6 +1000,7 @@ async function downloadDiscordAttachment(context, args = {}) {
     filename,
     saveAs: args.save_as,
     unique: !args.save_as,
+    sandboxRoot,
   });
 
   return {
@@ -975,6 +1295,7 @@ async function executeTool(name, args = {}, context) {
           const channelId = args.channel_id || message.channelId;
           const channel = await client.channels.fetch(channelId);
           if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          await assertCanReadChannelHistory(channel, message);
           const query = String(args.query || '').toLowerCase();
           if (!query) return { error: 'query is required' };
           const scan = Math.min(Math.max(Number(args.scan) || 300, 50), 1000);
@@ -989,6 +1310,7 @@ async function executeTool(name, args = {}, context) {
           const channelId = args.channel_id || message.channelId;
           const channel = await client.channels.fetch(channelId);
           if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          await assertCanReadChannelHistory(channel, message);
           const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
           const messages = await fetchChannelMessages(channel, { limit, authorId: args.author_id || null });
           return { channel_id: channelId, count: messages.length, messages: messages.map(formatDiscordMessage) };
@@ -999,6 +1321,7 @@ async function executeTool(name, args = {}, context) {
           const channelId = args.channel_id || message.channelId;
           const channel = await client.channels.fetch(channelId);
           if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+          await assertCanReadChannelHistory(channel, message);
           const msg = await channel.messages.fetch(args.message_id);
           return formatDiscordMessage(msg);
         }
@@ -1006,8 +1329,10 @@ async function executeTool(name, args = {}, context) {
         if (action === 'list_channels') {
           if (!message.guild) return { error: 'Not in a guild' };
           const query = String(args.query || '').toLowerCase();
+          const requester = message.member || message.author;
           const channels = [...message.guild.channels.cache.values()]
             .filter(ch => ch.isTextBased?.())
+            .filter(ch => userCanViewChannel(ch, requester))
             .filter(ch => !query || ch.name.toLowerCase().includes(query))
             .slice(0, 50).map(ch => ({ id: ch.id, name: ch.name, type: ch.type }));
           return { count: channels.length, channels };
@@ -1057,7 +1382,10 @@ async function executeTool(name, args = {}, context) {
         const timeoutMs = Math.min(Math.max(Number(args.timeout_ms) || 30000, 1000), 120000);
         const command = String(args.command || '');
 
-        if (ENABLE_DOCKER_ISOLATION && await isDockerAvailable()) {
+        if (ENABLE_DOCKER_ISOLATION) {
+          if (!await isDockerAvailable()) {
+            return { error: 'Docker isolation is required but Docker is unavailable. Refusing host execution.' };
+          }
           return await runInDocker({
             command: ['sh', '-lc', command],
             cwd: SANDBOX_ROOT,
@@ -1082,7 +1410,10 @@ async function executeTool(name, args = {}, context) {
         const timeoutMs = Math.min(Math.max(Number(args.timeout_ms) || 30000, 1000), 120000);
         const code = String(args.code || '');
 
-        if (ENABLE_DOCKER_ISOLATION && await isDockerAvailable()) {
+        if (ENABLE_DOCKER_ISOLATION) {
+          if (!await isDockerAvailable()) {
+            return { error: 'Docker isolation is required but Docker is unavailable. Refusing host execution.' };
+          }
           const codeFile = await resolveSandboxPath('.turbo-python-input.py');
           await fs.writeFile(codeFile, code, 'utf8');
           const result = await runInDocker({
@@ -1145,6 +1476,9 @@ async function executeTool(name, args = {}, context) {
             return { ok: true, path: args.path, bytes: Buffer.byteLength(String(args.content ?? ''), 'utf8') };
           }
           case 'delete': {
+            if (isSandboxRootPath(filePath)) {
+              return { error: 'Refusing to delete the sandbox root directory' };
+            }
             const stat = await fs.stat(filePath);
             if (stat.isDirectory()) {
               await fs.rm(filePath, { recursive: true, force: true });
@@ -1159,18 +1493,13 @@ async function executeTool(name, args = {}, context) {
       }
 
       case 'download_url_file': {
-        const response = await fetch(args.url, {
-          headers: { 'User-Agent': 'TurboBot/1.0' },
-        });
-        if (!response.ok) return { error: `Download failed (${response.status})` };
-        const contentLength = Number(response.headers.get('content-length'));
-        if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
-          return { error: `Download is too large (${contentLength} bytes)` };
+        let downloaded;
+        try {
+          downloaded = await fetchUrlToBuffer(args.url, { maxBytes: MAX_DOWNLOAD_BYTES });
+        } catch (error) {
+          return { error: error.message || String(error) };
         }
-        const buffer = Buffer.from(await response.arrayBuffer());
-        if (buffer.length > MAX_DOWNLOAD_BYTES) {
-          return { error: `Download is too large (${buffer.length} bytes)` };
-        }
+        const buffer = downloaded.buffer;
         let fallbackName = `download-${Date.now()}`;
         try {
           fallbackName = path.basename(new URL(args.url).pathname) || fallbackName;
@@ -1181,7 +1510,7 @@ async function executeTool(name, args = {}, context) {
         const filePath = await resolveSandboxPath(filename);
         await fs.mkdir(path.dirname(filePath), { recursive: true });
         await fs.writeFile(filePath, buffer);
-        return { ok: true, path: filename, bytes: buffer.length, content_type: response.headers.get('content-type') };
+        return { ok: true, path: filename, bytes: buffer.length, content_type: downloaded.contentType };
       }
 
       case 'publish_to_web': {
@@ -1274,6 +1603,8 @@ async function executeTool(name, args = {}, context) {
 
       case 'attachment_tool': {
         const action = String(args.action || '');
+        const attachmentSandboxRoot = attachmentSandboxRootForMessage(message);
+        await fs.mkdir(attachmentSandboxRoot, { recursive: true });
 
         if (action === 'list') {
           const messages = await getContextMessages(context);
@@ -1287,6 +1618,7 @@ async function executeTool(name, args = {}, context) {
             const channelId = args.channel_id || message.channelId;
             const channel = await client.channels.fetch(channelId);
             if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
+            await assertCanReadChannelHistory(channel, message);
             target = await channel.messages.fetch(args.message_id);
           }
           return {
@@ -1299,14 +1631,14 @@ async function executeTool(name, args = {}, context) {
         }
 
         if (action === 'download') {
-          const result = await downloadDiscordAttachment(context, args);
+          const result = await downloadDiscordAttachment(context, args, { sandboxRoot: attachmentSandboxRoot });
           if (result.error) return result;
           const { buffer, ...publicResult } = result;
           return publicResult;
         }
 
         if (action === 'read') {
-          const downloaded = await downloadDiscordAttachment(context, args);
+          const downloaded = await downloadDiscordAttachment(context, args, { sandboxRoot: attachmentSandboxRoot });
           if (downloaded.error) return downloaded;
           const { buffer, ...meta } = downloaded;
           const maxChars = Math.min(Math.max(Number(args.max_chars) || 20000, 100), 100000);
@@ -1349,14 +1681,14 @@ async function executeTool(name, args = {}, context) {
           let sourceName = args.path || args.url || '';
 
           if (args.path) {
-            const filePath = await resolveSandboxPath(args.path);
+            const filePath = await resolveSandboxPath(args.path, attachmentSandboxRoot);
             const stat = await fs.stat(filePath);
             if (!stat.isFile()) return { error: 'Not a file' };
             if (stat.size > MAX_IMAGE_BYTES) return { error: 'Image is too large to analyze' };
             buffer = await fs.readFile(filePath);
             mimeType = normalizeImageMime(null, args.path);
           } else if (args.attachment_id || args.filename || args.message_id) {
-            const downloaded = await downloadDiscordAttachment(context, args);
+            const downloaded = await downloadDiscordAttachment(context, args, { sandboxRoot: attachmentSandboxRoot });
             if (downloaded.error) return downloaded;
             buffer = downloaded.buffer;
             mimeType = normalizeImageMime(downloaded.content_type, downloaded.name);
@@ -1364,12 +1696,13 @@ async function executeTool(name, args = {}, context) {
             attachmentId = downloaded.attachment_id;
             sourceName = downloaded.name;
           } else if (args.url) {
-            const response = await fetch(args.url, { headers: { 'User-Agent': 'TurboBot/1.0' } });
-            if (!response.ok) return { error: `Image download failed (${response.status})` };
-            const contentLength = Number(response.headers.get('content-length'));
-            if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) return { error: 'Image is too large to analyze' };
-            buffer = Buffer.from(await response.arrayBuffer());
-            mimeType = normalizeImageMime(response.headers.get('content-type'), args.url);
+            try {
+              const downloaded = await fetchUrlToBuffer(args.url, { maxBytes: MAX_IMAGE_BYTES });
+              buffer = downloaded.buffer;
+              mimeType = normalizeImageMime(downloaded.contentType, args.url);
+            } catch (error) {
+              return { error: error.message || String(error) };
+            }
           } else {
             return { error: 'Provide path, url, attachment_id, filename, or message_id' };
           }
@@ -1399,7 +1732,7 @@ async function executeTool(name, args = {}, context) {
         if (action === 'attach') {
           const fileArg = String(args.path || '').trim();
           if (!fileArg) return { error: 'path is required' };
-          const filePath = await resolveSandboxPath(fileArg);
+          const filePath = await resolveSandboxPath(fileArg, attachmentSandboxRoot);
           const stat = await fs.stat(filePath);
           if (!stat.isFile()) return { error: 'Not a file' };
 
@@ -1415,7 +1748,7 @@ async function executeTool(name, args = {}, context) {
           return {
             ok: true,
             queued: attachmentName,
-            path: path.relative(SANDBOX_ROOT, filePath),
+            path: path.relative(attachmentSandboxRoot, filePath),
             bytes: stat.size,
           };
         }

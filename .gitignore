@@ -3,3 +3,4 @@ sandbox/
 .env
 preferences.json
 package-lock.json
+logs/
