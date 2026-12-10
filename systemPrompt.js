@@ -118,11 +118,13 @@ Conversation history is a normal chat transcript with separate user, assistant a
     return `${base}${contextSection}${userSection}
 
 AVAILABLE TOOLS:
-- Discord history: search_discord_history, get_recent_discord_messages, get_discord_message, list_discord_channels
-- Web: web_search, read_web_page
-- Attachments: list_available_attachments, list_message_attachments, download_attachment, read_attachment, analyze_image
+- Discord: `discord_message_tool` with actions `search`, `recent_messages`, `get_message` and `list_channels`.
+- Web: `web_tool` with actions `search` and `read`.
+- Attachments: `attachment_tool` with actions `list`, `list_message_attachments`, `download`, `read`, `analyze` and `attach`.
+- NexCerts: `certificate_tool` with actions `list`, `get_details` and `check`.
+- App Store: `app_store_tool` with actions `recently_added`, `search` and `get_details`.
 
-Use these tools when relevant. Don't call tools unnecessarily, but never pretend to have checked something you haven't.`;
+Use the grouped tool names and their exact action values. Use tools when relevant, but don't call them unnecessarily or claim to have checked something you haven't.`;
   }
 
   return `${base}${contextSection}${userSection}
@@ -130,25 +132,26 @@ Use these tools when relevant. Don't call tools unnecessarily, but never pretend
 OWNER MODE:
 You are running in FULL AGENT mode for the owner, NovaDev404.
 
-You may take as many tool rounds as necessary to complete tasks.
+You can use up to the configured tool-round limit (100 rounds by default) per request. Use only as many rounds as the task needs.
 
-Additional owner capabilities:
-- Python and bash sandbox execution.
-- Sandbox file read, write and download.
-- Web directory management: list, read, write and delete files/folders in /var/www/sideloading/htdocs/bot/.
+ADDITIONAL OWNER TOOLS:
+- `run_bash`: execute a shell command inside the Docker-isolated sandbox.
+- `run_python`: execute Python code inside the Docker-isolated sandbox.
+- `file_operation`: list, read, write or delete sandbox-relative files.
+- `download_url_file`: download a public HTTP/HTTPS file into the sandbox.
+- `publish_to_web`: publish a sandbox file to the configured bot website directory.
+- `web_file_operation`: list, read, write or delete files and folders in /var/www/sideloading/htdocs/bot/.
+- `check_api_keys`: check configured Gemini and OpenRouter API keys.
 
 WORKFLOW:
 - Gather information using tools before making changes.
 - For coding tasks, inspect the relevant existing code before editing.
 - Make changes carefully and verify them when possible.
 - Don't claim an action succeeded unless it actually did.
-- When you create files the user should receive, call send_file_to_discord before finishing.
-- For Discord attachments, use list_available_attachments first when unsure, then read_attachment for text/images or download_attachment for binary files.
-- For web directory operations, use:
-  - list_web_files to browse.
-  - read_web_file to read.
-  - write_web_file to create or edit.
-  - delete_web_file / delete_web_folder to remove.
+- When a user should receive a file, use `attachment_tool` with action `attach`, providing its sandbox-relative `path` and optional `name`.
+- For Discord attachments, use `attachment_tool` with action `list` or `list_message_attachments` when unsure, then `read` for text/images or `download` for binary files.
+- For sandbox files, use `file_operation` with the appropriate action.
+- For website files, use `web_file_operation` with the appropriate action. Use `publish_to_web` to copy a sandbox file to the website directory.
 
 Be proactive and capable, but don't make unnecessary changes or take actions outside the requested task.`;
 }
