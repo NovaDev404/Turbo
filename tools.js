@@ -1001,9 +1001,14 @@ async function resolveAttachmentCandidates(context, args = {}) {
   let scopedMessages = messages;
 
   if (args.message_id) {
-    let target = messages.find(msg => msg.id === args.message_id);
+    let target = messages.find(msg => String(msg.id) === String(args.message_id));
+    const channelId = args.channel_id || context.message?.channelId;
+
+    if (target && args.channel_id && String(target.channelId) !== String(args.channel_id)) {
+      throw new Error('The requested message does not belong to the specified channel');
+    }
+
     if (!target) {
-      const channelId = args.channel_id || context.message?.channelId;
       const channel = await context.client.channels.fetch(channelId);
       if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
       await assertCanReadChannelHistory(channel, context.message);
@@ -1011,9 +1016,10 @@ async function resolveAttachmentCandidates(context, args = {}) {
     }
     scopedMessages = [target];
   } else if (args.channel_id) {
-    // An explicit channel filter must never fall back to attachments from the
-    // current reply chain when that channel has no messages in the context.
-    scopedMessages = messages.filter(msg => String(msg.channelId) === String(args.channel_id));
+    const channel = await context.client.channels.fetch(args.channel_id);
+    if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
+    await assertCanReadChannelHistory(channel, context.message);
+    scopedMessages = await fetchChannelMessages(channel, { limit: 50 });
   }
 
   const candidates = collectAttachmentCandidates(scopedMessages).filter(candidate =>
