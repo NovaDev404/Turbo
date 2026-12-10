@@ -142,7 +142,7 @@ async function analyzeImageWithAlly({ apiKey, model, prompt, mimeType, base64Dat
     const description = typeof content === 'string'
       ? content
       : Array.isArray(content)
-        ? content.map(part => typeof part?.text === 'string' ? part.text : '').filter(Boolean).join('\\n')
+        ? content.map(part => typeof part?.text === 'string' ? part.text : '').filter(Boolean).join('\n')
         : '';
 
     if (!description.trim()) {
@@ -180,5 +180,6 @@ async function withAllyKey(operation) {
 
 export {
   createAllyClient,
+  analyzeImageWithAlly,
   withAllyKey,
 };
