@@ -25,8 +25,9 @@ function attachmentNote(attachment) {
 }
 
 function messageToChatTurn(discordMessage, botUserId) {
+  const rawContent = typeof discordMessage?.content === 'string' ? discordMessage.content : '';
   const content = sanitizeUserText(
-    discordMessage.content.replace(/<@!?[0-9]+>/g, '')
+    rawContent.replace(/<@!?[0-9]+>/g, '')
   );
   const attachments = [...(discordMessage.attachments?.values?.() || [])];
   if (!content && !attachments.length) return null;
@@ -61,7 +62,9 @@ async function buildReplyChain(message) {
     if (!currentMsg.reference?.messageId) break;
 
     try {
-      currentMsg = await message.channel.messages.fetch(currentMsg.reference.messageId);
+      currentMsg = typeof currentMsg.fetchReference === 'function'
+        ? await currentMsg.fetchReference()
+        : await message.channel.messages.fetch(currentMsg.reference.messageId);
     } catch {
       break;
     }
