@@ -14,6 +14,28 @@ function serializeToolResult(result) {
   }
 }
 
+function normalizeToolName(name) {
+  return String(name || '').replace(/^default_api:/i, '');
+}
+
+function parseToolArguments(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value !== 'string' || !value.trim()) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function toolResultFailed(result) {
+  if (result === null || result === undefined) return true;
+  if (result === false) return true;
+  if (typeof result !== 'object') return false;
+  return result.ok === false || Boolean(result.error);
+}
+
 function redactSensitiveFields(obj) {
   if (!obj || typeof obj !== 'object') return obj;
   
@@ -65,6 +87,9 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
         messages,
         tools,
         tool_choice: 'auto',
+        // Pick a provider on the first turn, then keep its native tool history
+        // intact for every subsequent round of this conversation.
+        provider: provider || undefined,
       });
 
       provider = result.provider;
@@ -85,15 +110,18 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
       }
 
       for (const toolCall of toolCalls) {
-        const toolName = toolCall.function.name;
-        const toolArgs = JSON.parse(toolCall.function.arguments || '{}');
+        const modelToolName = toolCall?.function?.name || '';
+        const toolName = normalizeToolName(modelToolName);
+        const toolArgs = parseToolArguments(toolCall?.function?.arguments);
+        const toolCallId = toolCall?.id || `call_${toolName || 'tool'}_${rounds}`;
+        const detail = describeToolAction(toolName, toolArgs);
 
         if (onProgress) {
-          onProgress({
+          await onProgress({
             phase: 'tool_start',
             round: rounds,
             tool: toolName,
-            detail: describeToolAction(toolName, toolArgs),
+            detail,
           });
         }
 
@@ -106,23 +134,27 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
             outboundFiles,
           });
         } catch (error) {
-          toolResult = { error: error.message || String(error) };
+          console.error(`[Turbo] Tool ${toolName} failed:`, error);
+          toolResult = { error: error.message || String(error), code: error.code || null };
         }
 
+        const failed = toolResultFailed(toolResult);
         if (onProgress) {
-          onProgress({
+          await onProgress({
             phase: 'tool_done',
             round: rounds,
             tool: toolName,
-            detail: describeToolAction(toolName, toolArgs),
-            summary: toolResult?.ok ? 'Done' : 'Failed',
+            detail,
+            summary: failed
+              ? `Failed: ${String(toolResult?.error || 'Tool reported failure').slice(0, 180)}`
+              : 'Done',
           });
         }
 
         const serialized = serializeToolResult(redactSensitiveFields(toolResult));
         messages.push({
           role: 'tool',
-          tool_call_id: toolCall.id,
+          tool_call_id: toolCallId,
           content: serialized,
         });
       }
