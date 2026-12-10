@@ -9,8 +9,6 @@ import {
 
 import { analyzeImageWithOpenRouter } from '../src/providers/openrouter.js';
 
-import { analyzeImageWithAlly } from '../src/providers/ally.js';
-
 import {
   VISION_PROVIDER_ORDER,
   runVisionFallback,
@@ -35,52 +33,11 @@ import {
   userCanReadChannelHistory,
 } from '../tools.js';
 
-test('Ally vision sends OpenAI-compatible multimodal content to the Personal API route', async () => {
-  const originalFetch = globalThis.fetch;
-  let capturedRequest;
-
-  globalThis.fetch = async (url, options) => {
-    capturedRequest = { url, options, body: JSON.parse(options.body) };
-    return {
-      ok: true,
-      status: 200,
-      async text() {
-        return JSON.stringify({
-          choices: [{ message: { content: 'The image shows a blue bicycle.' } }],
-        });
-      },
-    };
-  };
-
-  try {
-    const description = await analyzeImageWithAlly({
-      apiKey: 'ally_usr_test_key',
-      model: 'ally-2',
-      prompt: 'What is in this picture?',
-      mimeType: 'image/jpeg',
-      base64Data: 'dGVzdA==',
-    });
-
-    assert.equal(description, 'The image shows a blue bicycle.');
-    assert.equal(capturedRequest.url, 'https://ally.nabzclan.vip/v1/chat/completions');
-    assert.equal(capturedRequest.options.headers.Authorization, 'Bearer ally_usr_test_key');
-    assert.equal(capturedRequest.body.model, 'ally-2');
-    assert.equal(capturedRequest.body.messages[0].content[0].text, 'What is in this picture?');
-    assert.equal(
-      capturedRequest.body.messages[0].content[1].image_url.url,
-      'data:image/jpeg;base64,dGVzdA==',
-    );
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-
 test('vision provider treats no-image acknowledgements as failures', () => {
   assert.throws(
     () => normalizeVisionDescription(
       "I don't see an image attached to your message.",
-      'ally',
+      'openrouter',
     ),
     error => error.code === 'VISION_INPUT_NOT_RECEIVED' && error.status === 502,
   );
@@ -90,7 +47,7 @@ test('vision provider treats no-image acknowledgements as failures', () => {
   );
 });
 
-test('vision fallback skips Ally text-only acknowledgement and continues to OpenRouter', async () => {
+test('vision fallback uses only OpenRouter and Gemini', async () => {
   const attempts = [];
   const imageBytes = Buffer.from('verified-image-bytes');
   const result = await runVisionFallback({
@@ -99,41 +56,35 @@ test('vision fallback skips Ally text-only acknowledgement and continues to Open
     base64Data: imageBytes.toString('base64'),
     providers: [
       {
-        provider: 'ally',
-        keys: ['ally-test-key'],
-        model: 'ally-2',
-        analyze: async request => {
-          attempts.push('ally');
-          assert.equal(
-            Buffer.from(request.base64Data, 'base64').toString(),
-            imageBytes.toString(),
-          );
-          return "I don't see an image attached to your message.";
-        },
-      },
-      {
         provider: 'openrouter',
         keys: ['openrouter-test-key'],
         model: 'nvidia/nemotron-3.5-super-vl:free',
         analyze: async request => {
           attempts.push('openrouter');
-          assert.equal(
-            Buffer.from(request.base64Data, 'base64').toString(),
-            imageBytes.toString(),
-          );
+          assert.equal(Buffer.from(request.base64Data, 'base64').toString(), imageBytes.toString());
+          return "I don't see an image attached to your message.";
+        },
+      },
+      {
+        provider: 'gemini',
+        keys: ['gemini-test-key'],
+        model: 'gemini-2.5-flash',
+        analyze: async request => {
+          attempts.push('gemini');
+          assert.equal(Buffer.from(request.base64Data, 'base64').toString(), imageBytes.toString());
           return 'The image shows a city bicycle.';
         },
       },
     ],
   });
 
-  assert.deepEqual(attempts, ['ally', 'openrouter']);
-  assert.equal(result.provider, 'openrouter');
+  assert.deepEqual(attempts, ['openrouter', 'gemini']);
+  assert.equal(result.provider, 'gemini');
   assert.equal(result.description, 'The image shows a city bicycle.');
 });
 
-test('vision provider priority prefers OpenRouter and Gemini over undocumented Ally chat vision', () => {
-  assert.deepEqual(VISION_PROVIDER_ORDER, ['openrouter', 'gemini', 'ally']);
+test('vision provider priority includes only OpenRouter and Gemini', () => {
+  assert.deepEqual(VISION_PROVIDER_ORDER, ['openrouter', 'gemini']);
 });
 
 test('PNG signature validation rejects an HTML error page saved as a PNG', () => {
