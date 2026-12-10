@@ -17,15 +17,16 @@ Discord chat agent. Mention it, DM it, or start a message with `Turbo` / `Hey tu
 - File tools (`read_file`, `write_file`, `download_url_file`, etc.) are confined to `sandbox/` directory with path traversal and symlink protection
 - Web directory tools (`list_web_files`, `read_web_file`, `write_web_file`, `delete_web_file`, `delete_web_folder`) are confined to `/var/www/sideloading/htdocs/bot/` with path traversal protection and cannot delete the root directory
 - `run_bash` and `run_python` execute in Docker containers with:
-  - Memory and CPU limits
-  - Dropped capabilities (`--cap-drop=ALL`)
-  - `no-new-privileges` security option
-  - Sandbox directory mounted as the only host filesystem volume
-  - Runs as the host user UID/GID for proper file permissions
-  - Container filesystem is writable for downloads, temp files, package installs, etc.
-  - Network access available for downloads, API calls, etc.
+  - Memory, CPU, process-count and temporary-filesystem limits
+  - Dropped capabilities (`--cap-drop=ALL`) and `no-new-privileges`
+  - Read-only container root filesystem; writable sandbox volume and temporary filesystem
+  - Runs as the host user's UID/GID
+  - Docker bridge networking for outbound internet access (downloads, package installs and API requests)
+  - No host execution fallback unless `ALLOW_HOST_EXECUTION=true` is explicitly enabled
 
-If Docker is unavailable, commands fall back to direct process execution (less isolated). Set `ENABLE_DOCKER_ISOLATION=false` in `.env` to disable Docker isolation.
+Docker bridge networking gives the sandbox internet access, but it is not a network firewall: depending on the host's Docker/firewall configuration, containers may also be able to reach services on private networks or the Docker host. Keep credentials and sensitive files out of the sandbox, and use host firewall rules if private-network access must be blocked.
+
+Keep `ENABLE_DOCKER_ISOLATION=true` and `ALLOW_HOST_EXECUTION=false` in production. If Docker is unavailable, Turbo refuses to execute commands rather than silently running them on the host.
 
 ## Setup
 

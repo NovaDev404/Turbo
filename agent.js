@@ -13,114 +13,131 @@ function serializeToolResult(result) {
   }
 }
 
+function shortTarget(value, fallback = 'item') {
+  const target = String(value || '').trim();
+  if (!target) return fallback;
+  return target.split(/[\\/]/).filter(Boolean).pop() || fallback;
+}
+
 function describeToolAction(name, args = {}) {
+  const action = String(args.action || '');
+  const target = shortTarget(args.path || args.filename || args.name || args.url, 'file');
+
   switch (name) {
-    case 'web_search':
-      return `Searching the web for “${args.query || ''}”`;
-    case 'read_web_page':
-      return `Reading page ${args.url || ''}`;
+    case 'discord_message_tool':
+      switch (action) {
+        case 'search': return `Searching Discord messages for “${args.query || 'recent messages'}”`;
+        case 'recent_messages': return 'Looking at recent Discord messages';
+        case 'get_message': return 'Opening a Discord message';
+        case 'list_channels': return 'Looking through available Discord channels';
+        default: return 'Checking Discord messages';
+      }
+    case 'web_tool':
+      if (action === 'search') return `Searching the web for “${args.query || 'your query'}”`;
+      if (action === 'read') return 'Reading a webpage';
+      return 'Looking something up on the web';
+    case 'attachment_tool':
+      switch (action) {
+        case 'list': return 'Looking at available attachments';
+        case 'list_message_attachments': return 'Checking attachments on a Discord message';
+        case 'download': return `Downloading ${target}`;
+        case 'read': return `Reading ${target}`;
+        case 'analyze': return 'Looking at an image';
+        case 'attach': return `Preparing ${target} to send`;
+        default: return 'Checking an attachment';
+      }
+    case 'certificate_tool':
+      if (action === 'list') return 'Looking up certificates';
+      if (action === 'get_details') return 'Getting certificate details';
+      if (action === 'check') return 'Checking a certificate';
+      return 'Checking certificate information';
+    case 'app_store_tool':
+      if (action === 'recently_added') return 'Looking at recently added apps';
+      if (action === 'search') return `Searching apps for “${args.query || 'your query'}”`;
+      if (action === 'get_details') return 'Getting app details';
+      return 'Looking through the app store';
     case 'run_bash':
-      return `Running bash: ${String(args.command || '').slice(0, 120)}`;
+      return 'Running a command in the sandbox';
     case 'run_python':
-      return 'Running Python code in the sandbox';
-    case 'list_files':
-      return `Listing files in sandbox/${args.path || '.'}`;
-    case 'read_file':
-      return `Reading file sandbox/${args.path || ''}`;
-    case 'write_file':
-      return `Writing file sandbox/${args.path || ''}`;
+      return 'Running Python in the sandbox';
+    case 'file_operation':
+      if (action === 'list') return `Searching sandbox files in ${args.path || '.'}`;
+      if (action === 'read') return `Reading ${target}`;
+      if (action === 'write') return `Saving ${target}`;
+      if (action === 'delete') return `Deleting ${target}`;
+      return 'Working with sandbox files';
     case 'download_url_file':
-      return `Downloading ${args.url || ''}`;
-    case 'list_available_attachments':
-      return 'Listing available Discord attachments';
-    case 'list_message_attachments':
-      return 'Checking Discord attachments';
-    case 'download_attachment':
-    case 'download_discord_attachment':
-      return `Downloading Discord attachment${args.filename ? ` ${args.filename}` : args.attachment_id ? ` ${args.attachment_id}` : ''}`;
-    case 'read_attachment':
-      return `Reading Discord attachment${args.filename ? ` ${args.filename}` : args.attachment_id ? ` ${args.attachment_id}` : ''}`;
-    case 'analyze_image':
-      return `Analyzing image${args.path ? ` ${args.path}` : args.url ? ` from URL` : ''}`;
-    case 'send_file_to_discord':
-    case 'attach_file':
-      return `Queuing file for Discord: ${args.path || ''}`;
+      return `Downloading ${target}`;
     case 'publish_to_web':
-      return `Publishing sandbox/${args.path || ''} to web directory`;
-    case 'list_web_files':
-      return `Listing web directory ${args.path || '/'}`;
-    case 'read_web_file':
-      return `Reading web file ${args.path || ''}`;
-    case 'write_web_file':
-      return `Writing web file ${args.path || ''}`;
-    case 'delete_web_file':
-      return `Deleting web file ${args.path || ''}`;
-    case 'delete_web_folder':
-      return `Deleting web folder ${args.path || ''}`;
-    case 'search_discord_history':
-      return `Searching Discord history for “${args.query || ''}”`;
-    case 'get_recent_discord_messages':
-      return 'Fetching recent Discord messages';
-    case 'get_discord_message':
-      return `Fetching Discord message ${args.message_id || ''}`;
-    case 'list_discord_channels':
-      return 'Listing Discord channels';
+      return `Publishing ${target} to the website`;
+    case 'web_file_operation':
+      if (action === 'list') return `Looking through website files in ${args.path || '/'}`;
+      if (action === 'read') return `Reading website file ${target}`;
+      if (action === 'write') return `Updating website file ${target}`;
+      if (action === 'delete_file') return `Deleting website file ${target}`;
+      if (action === 'delete_folder') return `Deleting website folder ${target}`;
+      return 'Working with website files';
+    case 'check_api_keys':
+      return 'Checking API key connections';
     default:
-      return `Running ${name}`;
+      return 'Working on that';
   }
 }
 
-function summarizeToolResult(name, result) {
+function summarizeToolResult(name, result, args = {}) {
   if (!result || typeof result !== 'object') return 'done';
-  if (result.error) return `error: ${String(result.error).slice(0, 120)}`;
+  if (result.error) return String(result.error).slice(0, 120);
 
+  const action = String(args.action || '');
   switch (name) {
-    case 'web_search':
-      return `${result.count ?? result.results?.length ?? 0} results`;
-    case 'read_web_page':
-      return result.title ? `got “${String(result.title).slice(0, 80)}”` : 'page loaded';
+    case 'discord_message_tool':
+      if (action === 'search') return `Found ${result.count ?? result.matches?.length ?? 0} matching messages`;
+      if (action === 'recent_messages') return `Loaded ${result.count ?? result.messages?.length ?? 0} messages`;
+      if (action === 'get_message') return 'Message loaded';
+      if (action === 'list_channels') return `Found ${result.count ?? result.channels?.length ?? 0} channels`;
+      return 'Discord check complete';
+    case 'web_tool':
+      if (action === 'search') return `Found ${result.count ?? result.results?.length ?? 0} results`;
+      if (action === 'read') return result.title ? `Read “${String(result.title).slice(0, 70)}”` : 'Page read';
+      return 'Web lookup complete';
+    case 'attachment_tool':
+      if (action === 'list' || action === 'list_message_attachments') return `Found ${result.count ?? result.attachments?.length ?? 0} attachments`;
+      if (action === 'download') return `Downloaded ${result.path || 'attachment'}`;
+      if (action === 'read') return 'Attachment read';
+      if (action === 'analyze') return 'Image analysed';
+      if (action === 'attach') return 'File prepared';
+      return 'Attachment check complete';
+    case 'certificate_tool':
+      if (action === 'list') return `Found ${result.count ?? result.certificates?.length ?? 0} certificates`;
+      if (action === 'check') return 'Certificate check complete';
+      return 'Certificate details loaded';
+    case 'app_store_tool':
+      if (action === 'search') return `Found ${result.count ?? result.apps?.length ?? result.results?.length ?? 0} apps`;
+      if (action === 'recently_added') return 'Recently added apps loaded';
+      return 'App details loaded';
     case 'run_bash':
     case 'run_python':
-      return result.ok ? 'ok' : `exit ${result.code ?? '?'}`;
-    case 'list_files':
-      return `${result.entries?.length ?? 0} entries`;
-    case 'read_file':
-      return result.truncated ? 'read (truncated)' : 'read';
-    case 'write_file':
-      return `wrote ${result.bytes ?? 0} bytes`;
+      return result.ok ? 'Finished successfully' : `Finished with exit code ${result.code ?? '?'}`;
+    case 'file_operation':
+      if (action === 'list') return `Found ${result.entries?.length ?? 0} files`;
+      if (action === 'read') return result.truncated ? 'File read (truncated)' : 'File read';
+      if (action === 'write') return 'File saved';
+      if (action === 'delete') return 'File deleted';
+      return 'File operation complete';
     case 'download_url_file':
-    case 'download_attachment':
-    case 'download_discord_attachment':
-      return `saved ${result.path || 'file'} (${result.bytes ?? 0} bytes)`;
-    case 'list_available_attachments':
-    case 'list_message_attachments':
-      return `${result.attachments?.length ?? result.count ?? 0} attachments`;
-    case 'read_attachment':
-      return result.kind === 'text' ? 'attachment read' : result.kind === 'image' ? 'image analyzed' : 'attachment saved';
-    case 'analyze_image':
-      return 'image analyzed';
-    case 'send_file_to_discord':
-    case 'attach_file':
-      return `queued ${result.queued || 'file'}`;
+      return `Downloaded ${result.path || 'file'}`;
     case 'publish_to_web':
-      return result.ok ? `published ${result.name}` : 'publish failed';
-    case 'list_web_files':
-      return `${result.entries?.length ?? 0} entries`;
-    case 'read_web_file':
-      return result.truncated ? 'read (truncated)' : 'read';
-    case 'write_web_file':
-      return `wrote ${result.bytes ?? 0} bytes`;
-    case 'delete_web_file':
-    case 'delete_web_folder':
-      return result.ok ? 'deleted' : 'delete failed';
-    case 'search_discord_history':
-      return `${result.count ?? 0} matches`;
-    case 'get_recent_discord_messages':
-      return `${result.count ?? 0} messages`;
-    case 'list_discord_channels':
-      return `${result.count ?? 0} channels`;
+      return result.ok ? `Published ${result.name || 'file'}` : 'Publish failed';
+    case 'web_file_operation':
+      if (action === 'list') return `Found ${result.entries?.length ?? 0} website files`;
+      if (action === 'read') return result.truncated ? 'Website file read (truncated)' : 'Website file read';
+      if (action === 'write') return 'Website file updated';
+      if (action === 'delete_file' || action === 'delete_folder') return result.ok ? 'Deleted' : 'Delete failed';
+      return 'Website file operation complete';
+    case 'check_api_keys':
+      return 'API key check complete';
     default:
-      return 'done';
+      return 'Done';
   }
 }
 
@@ -213,7 +230,7 @@ async function runAgent({
         });
       }
 
-      const summary = summarizeToolResult(name, result);
+      const summary = summarizeToolResult(name, result, args);
       toolTrace.push({ round, name, args, result, detail, summary });
       if (onProgress) {
         await onProgress({

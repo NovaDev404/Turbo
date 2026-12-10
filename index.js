@@ -131,22 +131,19 @@ function splitDiscordMessage(text) {
 }
 
 function hideUrlEmbeds(text) {
-  // First strip any existing <> around URLs
-  let cleaned = String(text || '').replace(/<([^>]+)>/g, '$1');
-  // Convert markdown links [text](url) to just the URL
-  cleaned = cleaned.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$2');
-  // Then wrap all URLs with <>, stripping trailing punctuation
-  return cleaned.replace(/(https?:\/\/[^\s<>]+|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s<>]+)/g, (url) => `<${url.replace(/[.,;:!?)>]+$/, '')}>`);
+  // Remove only Discord's URL-suppression wrappers; preserve mentions,
+  // custom emoji and other angle-bracket syntax.
+  return String(text || '').replace(/<(https?:\/\/[^>\s]+)>/g, '$1');
 }
 
-function buildStatusMessage({ phase, detail, activeTool = null }) {
-  if (phase === 'tool_start' && activeTool) {
-    return `\`${activeTool.detail || `Running ${activeTool.name}`}\``;
+function buildStatusMessage({ phase, detail, summary, activeTool = null }) {
+  if (phase === 'tool_start') {
+    return `⏳ ${activeTool?.detail || detail || 'Working on that'}…`;
   }
   if (phase === 'tool_done') {
-    return `\`${detail || 'Done'}\``;
+    return `✓ ${detail || 'Finished'}${summary ? ` — ${summary}` : ''}`;
   }
-  return '`Working…`';
+  return 'Working on that…';
 }
 
 async function safeEdit(statusMessage, content, files) {
@@ -219,6 +216,7 @@ async function handleChatMessage(message) {
           const content = buildStatusMessage({
             phase: event.phase,
             detail: event.detail,
+            summary: event.summary,
             activeTool: event.tool ? { name: event.tool, detail: event.detail } : null,
           });
 

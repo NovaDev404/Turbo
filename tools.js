@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import fssync from 'fs';
 import dns from 'dns/promises';
 import net from 'net';
+import ipaddr from 'ipaddr.js';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
@@ -96,29 +97,16 @@ function inIpv4Range(ip, cidrBase, bits) {
 }
 
 function isPrivateOrLocalIp(ip) {
-  const version = net.isIP(ip);
-  if (version === 4) {
-    return inIpv4Range(ip, '0.0.0.0', 8)
-      || inIpv4Range(ip, '10.0.0.0', 8)
-      || inIpv4Range(ip, '100.64.0.0', 10)
-      || inIpv4Range(ip, '127.0.0.0', 8)
-      || inIpv4Range(ip, '169.254.0.0', 16)
-      || inIpv4Range(ip, '172.16.0.0', 12)
-      || inIpv4Range(ip, '192.168.0.0', 16)
-      || inIpv4Range(ip, '224.0.0.0', 4)
-      || inIpv4Range(ip, '240.0.0.0', 4);
-  }
-  if (version === 6) {
-    const lowered = ip.toLowerCase();
-    if (lowered === '::1' || lowered === '::') return true;
-    if (lowered.startsWith('fe80:')) return true;
-    if (lowered.startsWith('fc') || lowered.startsWith('fd')) return true;
-    if (lowered.startsWith('::ffff:')) {
-      const mapped = lowered.replace(/^::ffff:/, '');
-      if (net.isIP(mapped) === 4) return isPrivateOrLocalIp(mapped);
+  try {
+    let address = ipaddr.parse(String(ip));
+    if (address.kind() === 'ipv6' && address.isIPv4MappedAddress()) {
+      address = address.toIPv4Address();
     }
+    return address.range() !== 'unicast';
+  } catch {
+    // Fail closed when an address cannot be parsed.
+    return true;
   }
-  return false;
 }
 
 function isBlockedHostname(hostname) {
@@ -156,20 +144,21 @@ async function validateOutboundUrl(inputUrl) {
     throw new Error('Domain is not allowed by policy');
   }
 
-  if (isIpAddress(parsed.hostname)) {
-    if (isPrivateOrLocalIp(parsed.hostname)) {
+  const hostname = String(parsed.hostname).replace(/^\[|\]$/g, '');
+  if (isIpAddress(hostname)) {
+    if (isPrivateOrLocalIp(hostname)) {
       throw new Error('Blocked private/local IP address');
     }
     return {
       url: parsed,
-      selectedAddress: parsed.hostname,
-      selectedFamily: net.isIP(parsed.hostname),
+      selectedAddress: hostname,
+      selectedFamily: net.isIP(hostname),
     };
   }
 
   let addresses = [];
   try {
-    addresses = await dns.lookup(parsed.hostname, { all: true, verbatim: true });
+    addresses = await dns.lookup(hostname, { all: true, verbatim: true });
   } catch {
     throw new Error('Could not resolve hostname');
   }
@@ -215,7 +204,7 @@ async function fetchUrlToBuffer(inputUrl, {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const dispatcher = createPinnedDispatcher(
-      current.url.hostname,
+      String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.selectedAddress,
       current.selectedFamily,
     );
@@ -235,6 +224,7 @@ async function fetchUrlToBuffer(inputUrl, {
         const location = response.headers.get('location');
         if (!location) throw new Error(`Redirect (${response.status}) missing Location header`);
         if (redirectCount >= maxRedirects) throw new Error('Too many redirects');
+        await response.body?.cancel().catch(() => {});
         current = await validateOutboundUrl(new URL(location, current.url).toString());
         continue;
       }
@@ -269,7 +259,7 @@ async function fetchUrlToBuffer(inputUrl, {
       return {
         buffer: Buffer.concat(chunks),
         contentType: response.headers.get('content-type') || null,
-        finalUrl: current.toString(),
+        finalUrl: current.url.toString(),
       };
     } catch (error) {
       if (error?.name === 'AbortError') {
@@ -702,7 +692,7 @@ async function runInDocker({ command, args = [], cwd = SANDBOX_ROOT, input = nul
     '--memory', DOCKER_MEMORY_LIMIT,
     '--cpus', DOCKER_CPU_LIMIT,
     '--pids-limit', String(DOCKER_PIDS_LIMIT),
-    '--network=none',
+    '--network=bridge',
     '--read-only',
     '--tmpfs', `/tmp:rw,noexec,nosuid,size=${DOCKER_TMPFS_SIZE}`,
     '--cap-drop=ALL',
