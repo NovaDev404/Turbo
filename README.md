@@ -138,7 +138,7 @@ Useful PM2 commands:
 
 ## Notes
 
-- Gemini is tried before OpenRouter; configured fallback keys are rotated after provider errors.
+- Ally is tried first, followed by Gemini and OpenRouter. A tool conversation stays on the provider that started it so provider-specific tool signatures and state are preserved; failed keys rotate within that provider.
 - Provider keys and model preferences are stored in `preferences.json` unless supplied through environment variables.
 - Sandbox files are stored in `sandbox/`.
 - The default Docker image is `python:3`. Override it with `DOCKER_IMAGE` if your workload needs a different runtime.
