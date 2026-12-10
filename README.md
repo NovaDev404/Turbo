@@ -1,4 +1,5 @@
 # Turbo
+<img width="100%" alt="turbo_banner" src="https://github.com/user-attachments/assets/1d880675-0d66-403b-a235-5a746b6ca0c1" />
 
 Turbo is a Discord chat agent for NexSideloading. Mention the bot, DM it, or start a message with `Turbo` or `Hey turbo`.
 
