@@ -190,6 +190,7 @@ export {
   redactSensitiveFields,
   normalizeKeys,
   retryDelayMs,
+  analyzeImageWithAlly,
   analyzeImageWithGemini,
   analyzeImageWithOpenRouter,
 };
