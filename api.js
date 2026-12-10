@@ -1,12 +1,12 @@
+import 'dotenv/config';
+import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { readConfig, normalizeKeys, keysForProvider, modelForProvider, moveKeyToBottom, saveConfig, getErrorDetails, retryDelayMs } from './aiProviders.js';
 import { buildWebSystemPrompt } from './systemPrompt.js';
 
-dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROVIDER_ORDER = ['gemini', 'openrouter'];
@@ -14,9 +14,87 @@ const PROVIDER_ORDER = ['gemini', 'openrouter'];
 const app = express();
 const PORT = process.env.API_PORT || 3001;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+
+const TURBO_API_TOKEN = String(process.env.TURBO_API_TOKEN || '').trim();
+const API_TOKEN_BUFFER = Buffer.from(TURBO_API_TOKEN);
+if (API_TOKEN_BUFFER.length < 32) {
+  throw new Error('TURBO_API_TOKEN must be configured with at least 32 characters before starting the Turbo API.');
+}
+
+const API_CORS_ORIGINS = String(process.env.API_CORS_ORIGINS || '')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean)
+  .map(origin => {
+    try {
+      return new URL(origin).origin;
+    } catch {
+      return '';
+    }
+  })
+  .filter(Boolean);
+
+const API_RATE_LIMIT_MAX = Math.max(1, Math.min(Number(process.env.API_RATE_LIMIT_MAX) || 20, 1000));
+const API_RATE_LIMIT_WINDOW_MS = Math.max(1000, Number(process.env.API_RATE_LIMIT_WINDOW_MS) || 60000);
+const apiRateLimitBuckets = new Map();
+const MAX_RATE_LIMIT_BUCKETS = 10000;
+
+function requireApiToken(req, res, next) {
+  const match = String(req.get('authorization') || '').match(/^Bearer\s+(.+)$/i);
+  const supplied = Buffer.from(match?.[1] || '');
+
+  if (!match || supplied.length !== API_TOKEN_BUFFER.length ||
+      !timingSafeEqual(supplied, API_TOKEN_BUFFER)) {
+    res.setHeader('WWW-Authenticate', 'Bearer');
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  return next();
+}
+
+function rateLimitChat(req, res, next) {
+  const now = Date.now();
+  const clientIp = req.ip || req.socket?.remoteAddress || 'unknown';
+  let bucket = apiRateLimitBuckets.get(clientIp);
+
+  if (!bucket || bucket.resetAt <= now) {
+    if (!bucket && apiRateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      for (const [key, value] of apiRateLimitBuckets) {
+        if (value.resetAt <= now) apiRateLimitBuckets.delete(key);
+      }
+      if (apiRateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+        return res.status(503).json({ error: 'Rate limiter is temporarily full. Try again shortly.' });
+      }
+    }
+
+    bucket = { count: 0, resetAt: now + API_RATE_LIMIT_WINDOW_MS };
+    apiRateLimitBuckets.set(clientIp, bucket);
+  }
+
+  if (bucket.count >= API_RATE_LIMIT_MAX) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+    return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+  }
+
+  bucket.count += 1;
+  return next();
+}
+
+// Restrict browser access to explicitly configured origins.
+// Non-browser clients still need the bearer token on /chat.
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, Boolean(origin && API_CORS_ORIGINS.includes(origin)));
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 86400,
+}));
+
+// Protect /chat before parsing potentially large request bodies.
+app.use('/chat', rateLimitChat, requireApiToken);
+app.use(express.json({ limit: '256kb' }));
 
 function messageText(content) {
   if (typeof content === 'string') return content;
@@ -189,10 +267,16 @@ async function streamWithProviders(messages) {
 
 // Chat endpoint
 app.post('/chat', async (req, res) => {
-  const { message, history = [] } = req.body;
+  const { message, history = [] } = req.body || {};
 
-  if (!message) {
-    return res.status(400).json({ error: 'No message provided' });
+  if (typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ error: 'A non-empty message string is required' });
+  }
+  if (message.length > 20000) {
+    return res.status(413).json({ error: 'Message is too long (maximum 20,000 characters)' });
+  }
+  if (!Array.isArray(history) || history.length > 30) {
+    return res.status(400).json({ error: 'History must be an array of at most 30 messages' });
   }
 
   // Set headers for streaming
