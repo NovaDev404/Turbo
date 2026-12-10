@@ -1,6 +1,9 @@
 import { modelForProvider } from './config.js';
 
-const PROVIDER_TIMEOUT_MS = Number(process.env.PROVIDER_TIMEOUT_MS || 60000);
+const configuredTimeoutMs = Number.parseInt(process.env.PROVIDER_TIMEOUT_MS || '', 10);
+const PROVIDER_TIMEOUT_MS = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
+  ? configuredTimeoutMs
+  : 60000;
 
 function messageText(content) {
   if (typeof content === 'string') return content;
@@ -322,28 +325,96 @@ function createGeminiClient(apiKey) {
 }
 
 async function analyzeImageWithGemini({ apiKey, model, prompt, mimeType, base64Data }) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const response = await fetch(`${url}?key=${encodeURIComponent(apiKey)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{
-        role: 'user',
-        parts: [
-          { text: prompt || 'Describe this image in detail.' },
-          { inline_data: { mime_type: mimeType, data: base64Data } },
-        ],
-      }],
-    }),
-  });
-
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(body.error?.message || `Gemini vision failed (${response.status})`);
+  if (typeof apiKey !== 'string' || !apiKey.trim()) {
+    throw new Error('Gemini vision requires an API key');
+  }
+  if (typeof base64Data !== 'string' || !base64Data.trim()) {
+    throw new Error('Gemini vision requires image data');
   }
 
-  const parts = body.candidates?.[0]?.content?.parts || [];
-  return parts.map(part => part.text || '').filter(Boolean).join('\n') || '';
+  const selectedModel = model || modelForProvider('gemini');
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{
+          role: 'user',
+          parts: [
+            { text: prompt || 'Describe this image in detail.' },
+            { inline_data: { mime_type: mimeType || 'image/png', data: base64Data } },
+          ],
+        }],
+      }),
+      signal: controller.signal,
+    });
+
+    const responseText = await response.text();
+    let body;
+    try {
+      body = responseText ? JSON.parse(responseText) : {};
+    } catch {
+      body = { message: responseText };
+    }
+
+    if (!response.ok) {
+      const apiError = body.error;
+      const message = typeof apiError === 'string'
+        ? apiError
+        : apiError?.message || body.message || `Gemini vision failed (${response.status})`;
+      const error = new Error(message);
+      error.status = response.status;
+      error.statusCode = response.status;
+      error.type = apiError?.status || apiError?.type || null;
+      error.code = apiError?.code || null;
+      error.error = apiError || body;
+      throw error;
+    }
+
+    const candidate = body.candidates?.[0];
+    const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+    const description = parts
+      .map(part => typeof part?.text === 'string' ? part.text : '')
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+
+    if (!description) {
+      const reason = candidate?.finishReason || body.promptFeedback?.blockReason;
+      const error = new Error(
+        reason
+          ? `Gemini vision returned no text (finish reason: ${reason})`
+          : 'Gemini vision returned an empty response',
+      );
+      error.status = 502;
+      error.statusCode = 502;
+      error.error = {
+        finishReason: candidate?.finishReason || null,
+        promptFeedback: body.promptFeedback || null,
+        response: body,
+      };
+      throw error;
+    }
+
+    return description;
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      const timeoutError = new Error(`Gemini vision request timed out after ${PROVIDER_TIMEOUT_MS}ms`);
+      timeoutError.status = 408;
+      timeoutError.statusCode = 408;
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function withGeminiKey(operation) {
