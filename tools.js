@@ -1019,7 +1019,7 @@ async function resolveAttachmentCandidates(context, args = {}) {
     const channel = await context.client.channels.fetch(args.channel_id);
     if (!channel?.isTextBased?.()) throw new Error('Channel is not text-based or not found');
     await assertCanReadChannelHistory(channel, context.message);
-    scopedMessages = await fetchChannelMessages(channel, { limit: 50 });
+    scopedMessages = (await fetchChannelMessages(channel, { limit: 50 })).messages;
   }
 
   const candidates = collectAttachmentCandidates(scopedMessages).filter(candidate =>
@@ -1409,26 +1409,27 @@ function formatDiscordMessage(message) {
 }
 
 async function fetchChannelMessages(channel, { limit = 50, authorId = null, scan = null } = {}) {
-  const target = Math.max(1, Number(scan || limit) || limit);
+  const scanLimit = Math.max(1, Number(scan || limit) || limit);
   const collected = [];
   const seen = new Set();
+  let scanned = 0;
   let before = null;
 
-  while (collected.length < target) {
-    const batchSize = Math.min(100, target - collected.length);
+  while (scanned < scanLimit) {
+    const batchSize = Math.min(100, scanLimit - scanned);
     const batch = await channel.messages.fetch({
       limit: batchSize,
       ...(before ? { before } : {}),
     });
     const page = [...(batch?.values?.() || [])];
     if (!page.length) break;
+    scanned += page.length;
 
     for (const msg of page) {
       if (!msg?.id || seen.has(String(msg.id))) continue;
       seen.add(String(msg.id));
       if (authorId && String(msg.author?.id) !== String(authorId)) continue;
       collected.push(msg);
-      if (collected.length >= target) break;
     }
 
     // Discord message collections are normally newest-first. Use the smallest
@@ -1447,9 +1448,12 @@ async function fetchChannelMessages(channel, { limit = 50, authorId = null, scan
     before = nextBefore;
   }
 
-  return collected.sort((a, b) =>
-    (Number(b.createdTimestamp) || 0) - (Number(a.createdTimestamp) || 0)
-  );
+  return {
+    messages: collected.sort((a, b) =>
+      (Number(b.createdTimestamp) || 0) - (Number(a.createdTimestamp) || 0)
+    ),
+    scanned,
+  };
 }
 
 async function executeTool(name, args = {}, context) {
@@ -1487,10 +1491,10 @@ async function executeTool(name, args = {}, context) {
           if (!query) return { error: 'query is required' };
           const scan = Math.min(Math.max(Number(args.scan) || 300, 50), 1000);
           const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
-          const messages = await fetchChannelMessages(channel, { scan, authorId: args.author_id || null });
+          const { messages, scanned } = await fetchChannelMessages(channel, { scan, authorId: args.author_id || null });
           const matches = messages.filter(msg => (msg.content || '').toLowerCase().includes(query))
             .slice(0, limit).map(formatDiscordMessage);
-          return { query: args.query, scanned: messages.length, count: matches.length, matches };
+          return { query: args.query, scanned, count: matches.length, matches };
         }
 
         if (action === 'recent_messages') {
@@ -1499,7 +1503,7 @@ async function executeTool(name, args = {}, context) {
           if (!channel?.isTextBased?.()) return { error: 'Channel is not text-based or not found' };
           await assertCanReadChannelHistory(channel, message);
           const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 50);
-          const messages = await fetchChannelMessages(channel, { limit, authorId: args.author_id || null });
+          const { messages } = await fetchChannelMessages(channel, { limit, authorId: args.author_id || null });
           return { channel_id: channelId, count: messages.length, messages: messages.map(formatDiscordMessage) };
         }
 
