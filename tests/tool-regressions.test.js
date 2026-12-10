@@ -19,6 +19,7 @@ import {
 } from '../src/agent/index.js';
 
 import {
+  analyzeDiscordMessageImages,
   fetchAttachmentBuffer,
   fetchChannelMessages,
   isDiscordAttachmentUrlExpired,
@@ -289,6 +290,71 @@ test('OpenRouter vision treats empty model output as a provider failure', async 
     globalThis.fetch = originalFetch;
   }
 });
+test('incoming Discord images are sent as base64 bytes to the vision provider', async () => {
+  const originalFetch = globalThis.fetch;
+  const imageBytes = Buffer.from('actual-image-payload');
+  let visionRequest = null;
+  let downloadedUrl = null;
+
+  const oldImageMessage = {
+    id: 'image-message',
+    channelId: 'channel-vision',
+    author: { id: 'user-vision', bot: false },
+    attachments: new Map([['image-1', {
+      id: 'image-1',
+      name: 'IMG_5400.png',
+      url: 'https://1.1.1.1/attachments/IMG_5400.png',
+      contentType: 'image/png',
+      size: imageBytes.length,
+    }]]),
+  };
+  const currentMessage = {
+    id: 'current-message',
+    channelId: 'channel-vision',
+    author: { id: 'user-vision', bot: false },
+    content: 'What is in this picture?',
+    attachments: new Map(),
+  };
+
+  globalThis.fetch = async url => {
+    downloadedUrl = String(url);
+    return new Response(imageBytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png' },
+    });
+  };
+
+  try {
+    const analyses = await analyzeDiscordMessageImages({
+      message: currentMessage,
+      contextMessages: [oldImageMessage, currentMessage],
+    }, {
+      prompt: currentMessage.content,
+      vision: async request => {
+        visionRequest = request;
+        return {
+          description: 'A photo of a red bicycle.',
+          provider: 'openrouter',
+        };
+      },
+    });
+
+    assert.equal(downloadedUrl, 'https://1.1.1.1/attachments/IMG_5400.png');
+    assert.equal(analyses.length, 1);
+    assert.equal(analyses[0].name, 'IMG_5400.png');
+    assert.equal(analyses[0].description, 'A photo of a red bicycle.');
+    assert.equal(analyses[0].provider, 'openrouter');
+    assert.equal(visionRequest.mimeType, 'image/png');
+    assert.equal(
+      Buffer.from(visionRequest.base64Data, 'base64').toString(),
+      imageBytes.toString(),
+    );
+    assert.match(visionRequest.prompt, /What is in this picture\?/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('Discord CDN detection includes cdn.discordapp.com attachment hosts', () => {
   assert.equal(isDiscordCdnHostname('cdn.discordapp.com'), true);
   assert.equal(isDiscordCdnHostname('media.discordapp.net'), true);
