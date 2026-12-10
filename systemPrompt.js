@@ -135,8 +135,8 @@ You are running in FULL AGENT mode for the owner, NovaDev404.
 You can use up to the configured tool-round limit (100 rounds by default) per request. Use only as many rounds as the task needs.
 
 ADDITIONAL OWNER TOOLS:
-- `run_bash`: execute a shell command inside the Docker-isolated sandbox.
-- `run_python`: execute Python code inside the Docker-isolated sandbox.
+- `run_bash`: execute a shell command in the sandbox (Docker isolation is enabled by default).
+- `run_python`: execute Python code in the sandbox (Docker isolation is enabled by default).
 - `file_operation`: list, read, write or delete sandbox-relative files.
 - `download_url_file`: download a public HTTP/HTTPS file into the sandbox.
 - `publish_to_web`: publish a sandbox file to the configured bot website directory.
