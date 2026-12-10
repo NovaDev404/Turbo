@@ -170,7 +170,7 @@ async function runAgent({ client, message, history, contextMessages, isSupportCh
             tool: toolName,
             detail,
             summary: failed
-              ? `Failed: ${toolFailureReason(toolResult).replace(/\\s+/g, ' ').slice(0, 350)}`
+              ? `Failed: ${toolFailureReason(toolResult).replace(/\s+/g, ' ').slice(0, 350)}`
               : 'Done',
           });
         }
