@@ -61,6 +61,10 @@ function cloneGeminiStep(step) {
       ? step.content
       : geminiTextContent(messageText(step.content));
   }
+  // For function_call, ensure id is set for call_id matching
+  if (step.type === 'function_call' && !cloned.id && step.name) {
+    cloned.id = `call_${step.name}_${Date.now()}`;
+  }
   return cloned;
 }
 
@@ -95,6 +99,22 @@ function toGeminiInput(messages) {
         continue;
       }
 
+      // Handle OpenAI-style tool_calls format
+      if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+        for (const toolCall of message.tool_calls) {
+          const callId = toolCall.id || `call_${toolCall.function?.name}_${Date.now()}`;
+          const fn = toolCall.function || {};
+          input.push({
+            type: 'function_call',
+            id: callId,
+            name: fn.name,
+            arguments: fn.arguments ? JSON.parse(fn.arguments) : {},
+          });
+          callNames.set(callId, fn.name);
+        }
+        continue;
+      }
+
       const text = messageText(message.content).trim();
       if (text) input.push({ type: 'model_output', content: geminiTextContent(text) });
       continue;
@@ -106,7 +126,8 @@ function toGeminiInput(messages) {
         input.push({
           type: 'function_result',
           name: toolName,
-          output: messageText(message.content),
+          call_id: message.tool_call_id,
+          result: [{ type: 'text', text: messageText(message.content) }],
         });
       }
       continue;
@@ -149,9 +170,9 @@ function interactionToChatCompletion(interaction) {
       if (text) texts.push(text);
     }
     if (step.type === 'function_call' && step.name) {
-      if (!step.id) step.id = `gemini-${step.name}-${toolCalls.length}`;
+      const callId = step.id || `call_${step.name}_${toolCalls.length}`;
       toolCalls.push({
-        id: step.id,
+        id: callId,
         type: 'function',
         signature: step.signature,
         function: {

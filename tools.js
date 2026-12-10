@@ -9,10 +9,7 @@ import { fileURLToPath } from 'url';
 import { AttachmentBuilder, PermissionFlagsBits } from 'discord.js';
 import { Agent as UndiciAgent } from 'undici';
 import {
-  analyzeImageWithGemini,
-  analyzeImageWithOpenRouter,
-  withGeminiKey,
-  withOpenRouterKey,
+  withVisionKey,
   readConfig,
   modelForProvider,
   keysForProvider,
@@ -205,6 +202,7 @@ async function fetchUrlToBuffer(inputUrl, {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
+    const isDiscordCdn = current.url.hostname.includes('discord.com') || current.url.hostname.includes('discordapp.net');
     const dispatcher = isGitHub ? undefined : createPinnedDispatcher(
       String(current.url.hostname).replace(/^\[|\]$/g, ''),
       current.selectedAddress,
@@ -215,7 +213,7 @@ async function fetchUrlToBuffer(inputUrl, {
         method: 'GET',
         redirect: 'manual',
         headers: {
-          'User-Agent': isGitHub ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' : 'TurboBot/1.0',
+          'User-Agent': (isGitHub || isDiscordCdn) ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' : 'TurboBot/1.0',
           ...headers,
         },
         signal: controller.signal,
@@ -228,10 +226,15 @@ async function fetchUrlToBuffer(inputUrl, {
         if (redirectCount >= maxRedirects) throw new Error('Too many redirects');
         await response.body?.cancel().catch(() => {});
         current = await validateOutboundUrl(new URL(location, current.url).toString());
+        // Re-check isDiscordCdn for the new URL on next iteration
         continue;
       }
 
       if (!response.ok) {
+        const isGitHub = current.url.hostname === 'github.com' || current.url.hostname.endsWith('.github.com');
+        if (isGitHub && response.status === 403) {
+          throw new Error(`GitHub blocked the request (403). The page may require authentication or be private.`);
+        }
         throw new Error(`Download failed (${response.status})`);
       }
 
@@ -1044,8 +1047,13 @@ async function fetchAttachmentBuffer(candidate) {
   const failures = [];
   for (const url of urls) {
     try {
+      // Discord CDN often blocks bot user agents, use browser-like UA
+      const isDiscordCdn = url.includes('discord.com') || url.includes('discordapp.net');
       const { buffer, contentType, finalUrl } = await fetchUrlToBuffer(url, {
         maxBytes: MAX_DOWNLOAD_BYTES,
+        headers: isDiscordCdn ? {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        } : {},
       });
 
       return {
@@ -1493,13 +1501,13 @@ async function executeTool(name, args = {}, context) {
           try {
             downloaded = await fetchUrlToBuffer(url, {
               maxBytes: Math.max(MAX_DOWNLOAD_BYTES, maxChars * 4),
-              timeoutMs: 45000,
+              timeoutMs: 60000, // Increased from 45s to 60s for slow sites like GitHub
               headers: {
                 Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
               },
             });
           } catch (error) {
-            return { error: error.message || String(error) };
+            return { error: `Failed to fetch ${url}: ${error.message || String(error)}` };
           }
 
           const contentType = downloaded.contentType || '';
@@ -1841,19 +1849,14 @@ async function executeTool(name, args = {}, context) {
             if (buffer.length > MAX_IMAGE_BYTES) return { ...meta, kind: 'image', error: 'Image is too large to analyze' };
             const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
             try {
-              const description = await withGeminiKey(async (apiKey, model) => analyzeImageWithGemini({
-                apiKey, model, prompt, mimeType: normalizeImageMime(contentType, meta.name), base64Data: buffer.toString('base64'),
-              }));
-              return { ...meta, kind: 'image', description, provider: 'gemini' };
-            } catch (geminiError) {
-              try {
-                const description = await withOpenRouterKey(async (apiKey, model) => analyzeImageWithOpenRouter({
-                  apiKey, model, prompt, mimeType: normalizeImageMime(contentType, meta.name), base64Data: buffer.toString('base64'),
-                }));
-                return { ...meta, kind: 'image', description, provider: 'openrouter' };
-              } catch (openrouterError) {
-                return { ...meta, kind: 'image', error: `Gemini: ${geminiError.message} | OpenRouter: ${openrouterError.message}` };
-              }
+              const { description, provider } = await withVisionKey({
+                prompt,
+                mimeType: normalizeImageMime(contentType, meta.name),
+                base64Data: buffer.toString('base64'),
+              });
+              return { ...meta, kind: 'image', description, provider };
+            } catch (error) {
+              return { ...meta, kind: 'image', error: error.message || String(error) };
             }
           }
 
@@ -1905,19 +1908,14 @@ async function executeTool(name, args = {}, context) {
 
           const prompt = args.prompt || 'Describe this image in detail and note any important text or UI.';
           try {
-            const description = await withGeminiKey(async (apiKey, model) => analyzeImageWithGemini({
-              apiKey, model, prompt, mimeType, base64Data: buffer.toString('base64'),
-            }));
-            return { description, source: sourceName, provider: 'gemini', ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
-          } catch (geminiError) {
-            try {
-              const description = await withOpenRouterKey(async (apiKey, model) => analyzeImageWithOpenRouter({
-                apiKey, model, prompt, mimeType, base64Data: buffer.toString('base64'),
-              }));
-              return { description, source: sourceName, provider: 'openrouter', ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
-            } catch (openrouterError) {
-              return { error: `Gemini: ${geminiError.message} | OpenRouter: ${openrouterError.message}`, ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
-            }
+            const { description, provider } = await withVisionKey({
+              prompt,
+              mimeType,
+              base64Data: buffer.toString('base64'),
+            });
+            return { description, source: sourceName, provider, ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
+          } catch (error) {
+            return { error: error.message || String(error), ...(savedPath ? { path: savedPath, attachment_id: attachmentId } : {}) };
           }
         }
 

@@ -102,6 +102,52 @@ async function withGeminiKeyRetry(operation) {
   throw lastError;
 }
 
+async function withVisionKey({ prompt, mimeType, base64Data }) {
+  // Try all Gemini keys first
+  let lastError = new Error('No Gemini or OpenRouter keys available');
+  const config = readConfig();
+
+  // Try Gemini vision with all keys
+  const geminiKeys = keysForProvider(config, 'gemini');
+  for (const key of geminiKeys) {
+    try {
+      const result = await analyzeImageWithGemini({
+        apiKey: key,
+        model: modelForProvider('gemini'),
+        prompt,
+        mimeType,
+        base64Data,
+      });
+      return { description: result, provider: 'gemini' };
+    } catch (error) {
+      lastError = error;
+      const errorDetails = getErrorDetails(error);
+      console.error(`[Turbo] Gemini vision key failed:`, errorDetails);
+    }
+  }
+
+  // Try OpenRouter vision with all keys
+  const openrouterKeys = keysForProvider(config, 'openrouter');
+  for (const key of openrouterKeys) {
+    try {
+      const result = await analyzeImageWithOpenRouter({
+        apiKey: key,
+        model: modelForProvider('openrouter'),
+        prompt,
+        mimeType,
+        base64Data,
+      });
+      return { description: result, provider: 'openrouter' };
+    } catch (error) {
+      lastError = error;
+      const errorDetails = getErrorDetails(error);
+      console.error(`[Turbo] OpenRouter vision key failed:`, errorDetails);
+    }
+  }
+
+  throw lastError;
+}
+
 export {
   PROVIDER_ORDER,
   PROVIDER_TIMEOUT_MS,
@@ -113,6 +159,7 @@ export {
   withGeminiKey,
   withOpenRouterKey,
   withGeminiKeyRetry,
+  withVisionKey,
   readConfig,
   keysForProvider,
   modelForProvider,
