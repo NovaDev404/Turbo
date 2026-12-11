@@ -564,7 +564,7 @@ async function checkAllyApiKey(apiKey, model) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: model || 'ally-2-fast',
+        model: model || 'ally-2',
         max_tokens: 1,
         messages: [{ role: 'user', content: 'ping' }],
       }),

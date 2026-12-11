@@ -42,6 +42,7 @@ function createAllyClient(apiKey) {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
+                reasoning_effort: "low",
                 ...body,
                 model: body.model || modelForProvider('ally'),
                 messages: openaiMessages(body.messages),
